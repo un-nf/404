@@ -33,45 +33,22 @@ If you want to contribute code, email `404mesh@proton.me` to join the team.
 
 ## Testing
 
-<!-- How did you test this? -->
-
-**Test environment:**
-- OS: 
-- Python: 
-- mitmproxy: 
-- Browser: 
-
-**Tests performed:**
-1. 
-2. 
-3. 
-
-**Sites tested:**
-- 
-
-**Profiles tested:**
-- 
+List the commands you ran, what passed, and what remains untested. Include the installation method, OS, kernel, toolchain, browser, and profiles where relevant. Redact private details.
 
 ## Checklist
 
-- [ ] Code follows existing style (PEP 8 for Python, project conventions for JS)
-- [ ] Self-reviewed the code
-- [ ] Commented complex logic
-- [ ] Updated documentation (README, comments, etc.)
-- [ ] No new warnings or errors introduced
-- [ ] Tested with multiple profiles
-- [ ] Tested on target sites (Google, Twitter, etc.)
-- [ ] No sensitive data in commits (tokens, certs, passwords)
+- [ ] Followed the existing style for the affected component
+- [ ] Reviewed the diff and explained any non-obvious logic
+- [ ] Updated documentation and regression tests where applicable
+- [ ] Checked for new warnings or errors
+- [ ] Checked affected profiles and browser behavior where applicable
+- [ ] Excluded credentials, keys, tokens, and private logs
 - [ ] Commits are GPG-signed (team members only)
 
 ## Breaking Changes
 
-<!-- Does this break existing functionality? What needs to change for users? -->
+Describe any required changes to configuration, clients, or stored state.
 
 ## Security Impact
 
-<!-- Does this change the threat model? Introduce new risks? Handle sensitive data? -->
-
-## Additional Notes
-
-<!-- Anything else reviewers should know? -->
+Describe changes to privileges, trust boundaries, or sensitive data handling.

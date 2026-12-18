@@ -154,7 +154,7 @@ function defineMethod(target, name, fn) {
     });
 }
 function createScopedRng(runtime, fingerprint, label, salt = 'static') {
-    const seed = runtime.entropy.hash(`${label}:${fingerprint.audio_hash || 'static'}:${salt}:${runtime.entropy.sessionId}`);
+    const seed = runtime.entropy.hash(`${label}:${salt}:${runtime.entropy.sessionId}`);
     return runtime.entropy.rng(seed);
 }
 function numericField(value, fallback) {
@@ -260,6 +260,11 @@ function transformAudioEntry(entry, renderModel, clampToUnitRange = false) {
     let previous = 0;
     for (let index = 0, length = typedLength(entry); index < length; index += 1) {
         const original = entry[index];
+        // Preserve exact silence, non-finite analyser sentinels and out-of-range PCM.
+        if (!Number.isFinite(original) || original === 0 || (clampToUnitRange && Math.abs(original) >= 1)) {
+            previous = 0;
+            continue;
+        }
         let next = (original * renderModel.gain) + renderModel.bias + (previous * renderModel.feedback);
         next += Math.sin(index / renderModel.modulationPeriod) * renderModel.modulation;
         if (index % renderModel.stepStride === 0) {
@@ -366,7 +371,7 @@ export function installAudioSpoof() {
     const oscillatorPrototype = globalThis.OscillatorNode?.prototype;
     const frequencyGetter = findDescriptor(oscillatorPrototype, 'frequency')?.descriptor.get;
     const setFrequency = globalThis.AudioParam?.prototype.setValueAtTime;
-    if (frequencyGetter && setFrequency) {
+    if (!fingerprint.rendering_input && frequencyGetter && setFrequency) {
         const drift = persona.renderModel.modulation * 1.2e6 + persona.renderModel.feedback * 8.0e5;
         replaceMethod(oscillatorPrototype, 'start', (native, receiver, args) => {
             let frequency;
@@ -447,7 +452,7 @@ export function installAudioSpoof() {
         return messageResults.get(event);
     });
     const Native = globalThis.AudioContext;
-    if (typeof Native === 'function') {
+    if (!fingerprint.rendering_input && typeof Native === 'function') {
         const wrapped = markNativeLike(new Proxy(Native, { construct(native, args, newTarget) {
                 const options = args[0];
                 const converted = options && typeof options === 'object' ? new Proxy({}, { get(_target, key) {
@@ -472,17 +477,17 @@ export function installAudioSpoof() {
     }
     if (runtime.nativeRefs.analyserGetFloatFrequencyData) {
         const analyserModel = new WeakMap();
-        let analyserCounter = 0;
+
         const bins = findDescriptor(runtime.nativeRefs.analyserPrototype, 'frequencyBinCount')?.descriptor.get;
         defineMethod(runtime.nativeRefs.analyserPrototype, 'getFloatFrequencyData', markNativeCode(function getFloatFrequencyData(array) {
             const result = call(runtime.nativeRefs.analyserGetFloatFrequencyData, this, array);
             let renderModel = analyserModel.get(this);
             if (!renderModel) {
                 renderModel = buildRenderModel(runtime, fingerprint, {
-                    id: `${persona.id}:analyser:${analyserCounter}`,
+                    id: `${persona.id}:analyser`,
                     render: persona.renderModel,
                 });
-                analyserCounter += 1;
+
                 analyserModel.set(this, renderModel);
             }
             const count = Math.min(typedLength(array), bins ? Reflect.apply(bins, this, []) : typedLength(array));
@@ -517,11 +522,15 @@ export function installAudioSpoof() {
             return result;
         });
     }
-    if (runtime.nativeRefs.audioWorkletPrototype) {
+    if (!fingerprint.rendering_input && runtime.nativeRefs.audioWorkletPrototype) {
         const portDescriptor = Object.getOwnPropertyDescriptor(runtime.nativeRefs.audioWorkletPrototype, 'port');
         if (portDescriptor?.get) {
             replaceGetter(runtime.nativeRefs.audioWorkletPrototype, 'port', (port) => wrapWorkletPort(runtime, fingerprint, persona, port, 'AudioWorkletNode'));
         }
+    }
+    if (fingerprint.rendering_input) {
+        markModule('audio', { status: 'partial', detail: 'offline render and analyser readbacks, native live oscillator and device properties' });
+        return;
     }
     installAudioContextGetters(runtime, fingerprint, persona);
     installAudioDestinationGetters(runtime, persona);

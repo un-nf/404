@@ -4,7 +4,8 @@
     "variant": "firefox",
     "platform": "windows",
     "channel": "stable",
-    "selection_weight": 1
+    "selection_weight": 1,
+    "catalog_mode": "session-v3"
   },
   "extends": [
     "primitives/windows-tcp.json"
@@ -13,7 +14,7 @@
   "replace": [
     [
       "User-Agent",
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:158.0) Gecko/20100101 Firefox/158.0"
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0"
     ],
     [
       "Accept-Language",
@@ -88,14 +89,14 @@
     "access-control-request-method"
   ],
   "fingerprint": {
-    "name": "Firefox 158.0 - Windows 10",
+    "name": "Firefox 162 - Windows",
     "browser_family": "firefox-like",
     "browser_variant": "firefox",
     "browser_type": "firefox",
-    "browser_version": "158.0",
+    "browser_version": "162.0.1",
     "os": "Windows",
     "os_version": "10",
-    "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:158.0) Gecko/20100101 Firefox/158.0",
+    "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0",
     "platform": "Win32",
     "vendor": "",
     "vendorSub": "",
@@ -120,22 +121,19 @@
       "en-US",
       "en"
     ],
-    "canvas_hash": "firefox_win10_canvas_v1",
     "canvas_noise": {
       "small_canvas_threshold": 16,
-      "small_canvas_stride": 20,
-      "default_stride": 10,
-      "noise_probability": 0.1,
-      "delta_min": 1,
-      "delta_max": 1,
+      "small_canvas_stride": 4,
+      "default_stride": 4,
+      "noise_probability": 1,
+      "delta_min": 2,
+      "delta_max": 3,
       "integer_delta": true,
       "touch_alpha": false,
       "log_activity": false
     },
     "webgl_vendor": "Mozilla",
     "webgl_renderer": "ANGLE (Intel, Intel(R) HD Graphics Direct3D11 vs_5_0 ps_5_0), or similar",
-    "webgl_hash": "firefox_win10_webgl_v1",
-    "audio_hash": "firefox_win10_audio_v1",
     "audio_context": {
       "sample_rate": 48000,
       "channel_count": 2,
@@ -213,6 +211,9 @@
     "enable_webgl_spoof": true,
     "enable_audio_spoof": true,
     "enable_timezone_spoof": true,
+    "enable_navigator_spoof": true,
+    "enable_screen_spoof": true,
+    "enable_media_capabilities_spoof": true,
     "enable_automation_evasion": true,
     "enable_webrtc_spoof": true,
     "enable_performance_spoof": true,
@@ -226,12 +227,27 @@
     "enable_fingerprint_drift": true,
     "enable_speech_synthesis_spoof": true,
     "fonts": [
+      "Arial",
+      "Arial Black",
       "Calibri",
-      "HELV",
-      "MS UI Gothic",
-      "Marlett",
-      "Segoe UI Light",
-      "Small Fonts"
+      "Cambria",
+      "Candara",
+      "Comic Sans MS",
+      "Consolas",
+      "Constantia",
+      "Corbel",
+      "Courier New",
+      "Georgia",
+      "Impact",
+      "Lucida Console",
+      "Microsoft Sans Serif",
+      "Palatino Linotype",
+      "Segoe UI",
+      "Segoe UI Emoji",
+      "Tahoma",
+      "Times New Roman",
+      "Trebuchet MS",
+      "Verdana"
     ],
     "debug": false,
     "webgl_contexts": {
@@ -514,7 +530,9 @@
       "level": 1,
       "charging_time": 0,
       "discharging_time": null
-    }
+    },
+    "webgl_policy": "native-readback",
+    "font_inventory_policy": "profile-allowlist"
   },
   "seeded_overlays": {
     "hardware_profiles": [
@@ -660,6 +678,70 @@
         "packet_profile": {
           "tcp_window": 64240,
           "tcp_mss": 1400
+        }
+      }
+    ],
+    "font_bundles": [
+      {
+        "id": "windows-core",
+        "weight": 0.75,
+        "fingerprint": {
+          "fonts": [
+            "Arial",
+            "Arial Black",
+            "Calibri",
+            "Cambria",
+            "Candara",
+            "Comic Sans MS",
+            "Consolas",
+            "Constantia",
+            "Corbel",
+            "Courier New",
+            "Georgia",
+            "Impact",
+            "Lucida Console",
+            "Microsoft Sans Serif",
+            "Palatino Linotype",
+            "Segoe UI",
+            "Segoe UI Emoji",
+            "Tahoma",
+            "Times New Roman",
+            "Trebuchet MS",
+            "Verdana"
+          ]
+        }
+      },
+      {
+        "id": "windows-expanded",
+        "weight": 0.25,
+        "fingerprint": {
+          "fonts": [
+            "Arial",
+            "Arial Black",
+            "Calibri",
+            "Cambria",
+            "Candara",
+            "Comic Sans MS",
+            "Consolas",
+            "Constantia",
+            "Corbel",
+            "Courier New",
+            "Georgia",
+            "Impact",
+            "Lucida Console",
+            "Microsoft Sans Serif",
+            "Palatino Linotype",
+            "Segoe UI",
+            "Segoe UI Emoji",
+            "Tahoma",
+            "Times New Roman",
+            "Trebuchet MS",
+            "Verdana",
+            "Bahnschrift",
+            "Cascadia Code",
+            "Cascadia Mono",
+            "Segoe UI Variable"
+          ]
         }
       }
     ]

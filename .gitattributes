@@ -1,3 +1,21 @@
 # Downloaded profile hashes cover these exact UTF-8/LF Git blob bytes.
 src/STATIC_proxy/profiles/**/*.json text eol=lf
 src/STATIC_proxy/profiles/*.json text eol=lf
+
+# Shell scripts and Linux build inputs must check out with LF
+# everywhere, including Windows. CRLF breaks shell parsing.
+*.sh text eol=lf
+*.toml text eol=lf
+Makefile text eol=lf
+**/Makefile text eol=lf
+*.mk text eol=lf
+Dockerfile text eol=lf
+**/Dockerfile text eol=lf
+Dockerfile.* text eol=lf
+distro/rootfs/** text eol=lf
+docker/examples/*.yml text eol=lf
+src/ebpf/profiles/*.json text eol=lf
+src/ebpf/profiles/*.md text eol=lf
+tests/**/*.sh text eol=lf
+tests/**/*.pl text eol=lf
+tests/**/*.py text eol=lf

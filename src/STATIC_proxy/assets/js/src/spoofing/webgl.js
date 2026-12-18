@@ -1,7 +1,7 @@
 import { iterateEntries, iterate } from '../core/primordials.js';
 import { invoke, slice, arraySome, stringLower, ReflectIntrinsic as Reflect, NumberIntrinsic as Number, MapIntrinsic as Map, WeakMapIntrinsic as WeakMap } from '../core/primordials.js';
 import { getFingerprint } from '../core/config.js';
-import { markModule } from '../core/guard.js';
+import { getRuntime, markModule } from '../core/guard.js';
 import { findDescriptor, replaceMethod, replaceGetter } from '../core/descriptors.js';
 import { resolveWebGLParameters } from '../core/webgl-parameters.js';
 import { Int32ArrayIntrinsic as Int32Array, Float32ArrayIntrinsic as Float32Array } from '../core/primordials.js';
@@ -9,6 +9,47 @@ import { publicArray } from '../core/primordials.js';
 export { resolveWebGLParameter } from '../core/webgl-parameters.js';
 export function installWebGLSpoof() {
     const fp = getFingerprint(), precisionValues = new WeakMap();
+    if (fp.webgl_policy === 'native-readback') {
+        let installed = 0;
+        // Do not change descriptors of native GPU capabilities. Restrict readback
+        // protection to tightly packed client-memory RGBA8 default framebuffers.
+        for (const proto of iterate([globalThis.WebGLRenderingContext?.prototype, globalThis.WebGL2RenderingContext?.prototype])) {
+            if (!proto) continue;
+            const query = proto.getParameter;
+            const lost = proto.isContextLost;
+            const gl2 = proto === globalThis.WebGL2RenderingContext?.prototype;
+            installed += Number(replaceMethod(proto, 'readPixels', (native, gl, args) => {
+                const result = Reflect.apply(native, gl, args);
+                const [x, y, w, h, format, type, buffer, offset = 0] = args;
+                if (format !== 0x1908 || type !== 0x1401 || !(buffer instanceof Uint8Array)
+                    || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(w) || !Number.isSafeInteger(h)
+                    || !Number.isSafeInteger(x) || !Number.isSafeInteger(y) || x < 0 || y < 0 || w <= 0 || h <= 0
+                    || w + x > gl.drawingBufferWidth || h + y > gl.drawingBufferHeight
+                    || offset + 4 * w * h > buffer.length || Reflect.apply(lost, gl, [])) return result;
+                const parameter = key => Reflect.apply(query, gl, [key]);
+                if (parameter(gl2 ? 0x8caa : 0x8ca6) || (parameter(0x0d05) === 8 && w % 2)
+                    || (gl2 && (parameter(0x88ed) || parameter(0x0d02) || parameter(0x0d03)
+                        || parameter(0x0d04) || parameter(0x0c02) !== 0x0405))) return result;
+                const {hash, rng, sessionId} = getRuntime().entropy;
+                for (let row = 0; row < h; ++row) {
+                    const next = rng(hash(sessionId + ':webgl:' + (y + row)));
+                    for (let col = 0; col < x + w; ++col) {
+                        const delta = next() < 0.5 ? -2 : 2;
+                        if (col < x) continue;
+                        const at = offset + 4 * (row * w + col - x);
+                        if (buffer[at + 3] === 0) continue;
+                        for (let channel = at; channel < at + 3; ++channel) {
+                            const byte = buffer[channel] + delta;
+                            buffer[channel] = byte < 0 ? 0 : byte > 255 ? 255 : byte;
+                        }
+                    }
+                }
+                return result;
+            }));
+        }
+        markModule('webgl', {status: installed ? 'partial' : 'unavailable', detail: 'native capabilities, default framebuffer RGBA8 readback only'});
+        return;
+    }
     // Resolve every declaration before mutating any host descriptor. Extension
     // constants are not context-prototype properties.
     const configured = resolveWebGLParameters(fp);

@@ -53,19 +53,21 @@ impl TelemetrySink {
         Self { mode: cfg.mode }
     }
 
+    pub fn enabled(&self) -> bool { !matches!(self.mode, TelemetryMode::Off) }
+
     pub fn emit(&self, event: &str, flow_id: Uuid, payload: Value) {
-        let event_name = event.to_string();
-        let payload_for_log = payload.clone();
+
 
         match self.mode {
+            TelemetryMode::Off => return,
             TelemetryMode::Stdout => {
-                tracing::info!(%flow_id, event, payload = %payload_for_log);
+                tracing::info!(%flow_id, event, payload = %payload);
             }
             TelemetryMode::Json => {
                 let data = serde_json::json!({
-                    "event": event_name,
+                    "event": event,
                     "flow_id": flow_id,
-                    "payload": payload_for_log,
+                    "payload": payload,
                 });
                 println!("{}", data);
             }
@@ -75,12 +77,24 @@ impl TelemetrySink {
             guard.push(TelemetryEvent {
                 event: event.to_string(),
                 flow_id,
-                payload: payload_for_log,
+                payload: payload,
             });
             if guard.len() > TELEMETRY_BUFFER_CAP {
                 let overflow = guard.len() - TELEMETRY_BUFFER_CAP;
                 guard.drain(0..overflow);
             }
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn default_skips_logging_and_retention() {
+        let sink = TelemetrySink::new(TelemetryConfig::default());
+        let id = Uuid::new_v4();
+        assert!(!sink.enabled());
+        sink.emit("private", id, serde_json::json!({"sni":"fixture.invalid"}));
+        assert!(snapshot().iter().all(|e| e.flow_id != id));
     }
 }

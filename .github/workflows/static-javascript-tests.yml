@@ -39,6 +39,11 @@ jobs:
         with:
           node-version: "24"
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install native TLS build dependencies
+        shell: pwsh
+        run: |
+          choco install strawberryperl ninja llvm nasm -y
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
       - run: cargo test --locked --lib
         working-directory: src/STATIC_proxy
   browser-contracts:
@@ -87,6 +92,11 @@ jobs:
         with:
           node-version: "24"
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install native TLS build dependencies
+        shell: pwsh
+        run: |
+          choco install strawberryperl ninja llvm nasm -y
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
       - run: cargo build --locked
         working-directory: src/STATIC_proxy
       - run: npm run build

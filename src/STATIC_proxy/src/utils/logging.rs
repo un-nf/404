@@ -21,7 +21,7 @@ use tracing_subscriber::EnvFilter;
 
 /// Centralized tracing init so both binary + integration tests share the same behavior.
 pub fn init_tracing(json: bool) {
-    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "info,static_proxy=debug".into());
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "warn".into());
     let env_filter = EnvFilter::new(filter);
 
     if json {

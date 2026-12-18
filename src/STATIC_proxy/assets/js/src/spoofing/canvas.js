@@ -72,7 +72,7 @@ function buildCanvasContentSignature(imageData, runtime, scopeLabel) {
 function createNoiseRng(runtime, fingerprint, imageData, seedLabel) {
     const scope = resolveOriginKey(runtime);
     const signature = buildCanvasContentSignature(imageData, runtime, `${scope}:${seedLabel}`);
-    const seed = runtime.entropy.hash(`${fingerprint.canvas_hash || 'static'}:${runtime.entropy.sessionId}:${signature}`);
+    const seed = runtime.entropy.hash(`${runtime.entropy.sessionId}:${signature}`);
     return runtime.entropy.rng(seed);
 }
 export function injectCanvasNoise(imageData, runtime, fingerprint, noiseConfig, seedLabel = 'canvas') {

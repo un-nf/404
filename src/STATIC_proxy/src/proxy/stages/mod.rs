@@ -46,6 +46,7 @@ pub struct StagePipeline {
 }
 
 struct PipelineInner {
+    tls_compatibility: bool,
     stages: Vec<Arc<dyn FlowStage>>,
 }
 
@@ -65,9 +66,11 @@ impl StagePipeline {
         stages.push(Arc::new(AltSvcStage::new(cfg.alt_svc_strategy.clone())));
 
         Ok(Self {
-            inner: Arc::new(PipelineInner { stages }),
+            inner: Arc::new(PipelineInner { stages, tls_compatibility: cfg.tls_compatibility }),
         })
     }
+
+    pub fn tls_compatibility(&self) -> bool { self.inner.tls_compatibility }
 
     pub async fn process_request(&self, flow: &mut Flow) -> Result<()> {
         for stage in &self.inner.stages {

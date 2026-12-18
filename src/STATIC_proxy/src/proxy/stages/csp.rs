@@ -103,14 +103,27 @@ pub(crate) fn extract_existing_nonce(csp: &str) -> Option<String> {
         }
 
         for token in directive.split_whitespace().skip(1) {
-            let trimmed = token.trim_matches('\'');
-            if trimmed.len() > 6 && trimmed[..6].eq_ignore_ascii_case("nonce-") {
-                return Some(trimmed[6..].to_string());
+            if let Some(value) = nonce_value(token) {
+                return Some(value.to_owned());
             }
         }
     }
 
     None
+}
+
+// A nonce read from the origin may also become an HTML attribute.
+fn nonce_value(token: &str) -> Option<&str> {
+    let quoted = token.strip_prefix('\'')?.strip_suffix('\'')?;
+    if !quoted.get(..6)?.eq_ignore_ascii_case("nonce-") {
+        return None;
+    }
+    let value = &quoted[6..];
+    let data = value.trim_end_matches('=');
+    (!data.is_empty()
+        && value.len() - data.len() <= 2
+        && data.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_')))
+        .then_some(value)
 }
 
 fn rewrite_csp_headers_for_injected_nonce(response: &mut ResponseParts, nonce: &str) -> Result<()> {
@@ -136,78 +149,43 @@ fn rewrite_csp_headers_for_injected_nonce(response: &mut ResponseParts, nonce: &
 }
 
 pub(crate) fn rewrite_policy_for_injected_nonce(csp: &str, nonce: &str) -> String {
-    let nonce_token = format!("'nonce-{nonce}'");
-    let mut rewritten = Vec::new();
-    let mut default_tokens: Option<Vec<String>> = None;
-
-
-    let mut saw_script_src = false;
-
-
-    for directive in csp.split(';') {
-        let directive = directive.trim();
-        if directive.is_empty() {
-            continue;
-        }
-
-        let mut tokens = directive
-            .split_whitespace()
-            .map(|token| token.to_string())
-            .collect::<Vec<_>>();
-        if tokens.is_empty() {
-            continue;
-        }
-
-        let name = tokens[0].to_ascii_lowercase();
-        match name.as_str() {
-            "default-src" => {
-                default_tokens = Some(tokens[1..].to_vec());
-                rewritten.push(directive.to_string());
-            }
-            "child-src" => {
-                rewritten.push(directive.to_string());
-            }
-            "script-src" => {
-                saw_script_src = true;
-                append_csp_token_if_missing(&mut tokens, &nonce_token);
-
-                rewritten.push(tokens.join(" "));
-            }
-            "script-src-elem" => {
-                append_csp_token_if_missing(&mut tokens, &nonce_token);
-                rewritten.push(tokens.join(" "));
-            }
-            "worker-src" => {
-
-                rewritten.push(tokens.join(" "));
-            }
-            _ => rewritten.push(directive.to_string()),
-        }
-    }
-
-    if !saw_script_src {
-        if let Some(default_tokens) = default_tokens.as_ref() {
-            let mut tokens = vec!["script-src".to_string()];
-            tokens.extend(default_tokens.clone());
-            append_csp_token_if_missing(&mut tokens, &nonce_token);
-
-            rewritten.push(tokens.join(" "));
-        }
-    }
-
-    rewritten.join("; ")
+    // Each comma-separated CSP is enforced independently.
+    csp.split(',')
+        .map(|policy| rewrite_one_policy(policy, nonce))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
-fn append_csp_token_if_missing(tokens: &mut Vec<String>, expected: &str) {
-    if !is_none_token(expected) {
-        tokens.retain(|token| !is_none_token(token));
-    }
+fn rewrite_one_policy(policy: &str, nonce: &str) -> String {
+    // Only the effective directive for script elements governs the
+    // same-origin runtime. Do not change event handlers or worker sources.
+    let directives: Vec<_> = policy.split(';').collect();
+    for name in ["script-src-elem", "script-src", "default-src"] {
+        let Some(index) = directives.iter().position(|d| {
+            d.split_ascii_whitespace().next().is_some_and(|k| k.eq_ignore_ascii_case(name))
+        }) else {
+            continue;
+        };
+        let sources: Vec<_> = directives[index].split_ascii_whitespace().skip(1).collect();
+        // CSP3 section 6.7.3.2: adding a nonce can disable the site's own inline
+        // scripts. Leave such policies untouched, even when they block us.
+        if sources.iter().any(|s| s.eq_ignore_ascii_case("'unsafe-inline'"))
+            || sources.iter().any(|s| nonce_value(s) == Some(nonce))
+        {
+            return policy.to_owned();
+        }
 
-    if tokens.iter().skip(1).any(|token| token.eq_ignore_ascii_case(expected)) {
-        return;
+        let mut tokens = vec![if name == "default-src" { "script-src" } else { name }];
+        tokens.extend(sources.into_iter().filter(|s| !is_none_token(s)));
+        let replacement = format!("{} 'nonce-{nonce}'", tokens.join(" "));
+        if name == "default-src" {
+            return format!("{}; {replacement}", policy.trim_end().trim_end_matches(';'));
+        }
+        let mut result = directives;
+        result[index] = &replacement;
+        return result.join("; ");
     }
-
-    tokens.push(expected.to_string());
+    policy.to_owned()
 }
 
 fn is_none_token(token: &str) -> bool {
@@ -281,7 +259,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn on_response_finalized_rewrites_policy_after_injection() {
+    async fn on_response_finalized_keeps_inline_scripts_working() {
         let mut flow = Flow::new(RequestParts::default());
         flow.metadata.script_injected = true;
         flow.metadata.csp_nonce = Some("fresh123".to_string());
@@ -304,7 +282,7 @@ mod tests {
             .get(CONTENT_SECURITY_POLICY)
             .and_then(|value| value.to_str().ok())
             .unwrap();
-        assert!(rewritten.contains("script-src 'self' 'unsafe-inline' https://cdn.example 'nonce-fresh123'"));
+        assert_eq!(rewritten, "script-src 'self' 'unsafe-inline' https://cdn.example");
         assert!(!rewritten.contains("worker-src"));
         assert!(!rewritten.contains("blob:"));
         assert!(!rewritten.contains("script-src-elem 'nonce-fresh123'"));
@@ -393,6 +371,31 @@ mod tests {
             .unwrap();
         assert!(rewritten.contains("worker-src 'self' https://workers.example"));
         assert!(!rewritten.contains("blob:"));
+    }
+
+    #[test]
+    fn preserve_inline_fallbacks_and_scope_script_element_changes() {
+        for policy in [
+            "DEFAULT-src 'self' 'UNSAFE-inline'",
+            "script-src 'unsafe-inline' https://cdn.example",
+            "script-src 'unsafe-inline'; script-src-elem 'self' 'unsafe-inline'",
+            "script-src 'self' 'nonce-AbC'; object-src 'none'",
+        ] {
+            assert_eq!(rewrite_policy_for_injected_nonce(policy, "AbC"), policy);
+        }
+        let multiple = "script-src 'unsafe-inline'; script-src-elem https://cdn.example, default-src 'unsafe-inline'";
+        let result = rewrite_policy_for_injected_nonce(multiple, "AbC");
+        assert_eq!(result, "script-src 'unsafe-inline'; script-src-elem https://cdn.example 'nonce-AbC', default-src 'unsafe-inline'");
+    }
+
+    #[test]
+    fn nonce_value_is_case_sensitive_and_safe_for_an_attribute() {
+        for bad in ["'nonce-abc\"extra'", "nonce-raw", "'nonce-'","'nonc\u{00e9}-123'", "'nonce-a=b'"] {
+            assert!(extract_existing_nonce(&format!("script-src {bad}")).is_none());
+        }
+        assert_eq!(nonce_value("'NONCE-aB+_/-=='"), Some("aB+_/-=="));
+        let policy = rewrite_policy_for_injected_nonce("script-src 'nonce-aBC'", "abc");
+        assert!(policy.contains("'nonce-abc'"));
     }
 
     #[test]

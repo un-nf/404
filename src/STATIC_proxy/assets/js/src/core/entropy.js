@@ -29,10 +29,10 @@ export function initEntropy() {
     const fingerprint = runtime.config?.fingerprint || {};
     const startupSalt = String(runtime.config?.raw?.startup_salt || '');
     const driftEnabled = fingerprint.enable_fingerprint_drift !== false;
-    const sessionId = driftEnabled
+    const sessionId = fingerprint.rendering_input || (driftEnabled
         // Public bootstrap salts are correlation tokens, not private noise keys.
         ? privateSessionId()
-        : 'static';
+        : 'static');
     const origin = (() => {
         try {
             return typeof globalThis.origin === 'string' ? globalThis.origin : location.origin;
@@ -42,7 +42,7 @@ export function initEntropy() {
         }
     })();
     const realm = typeof WorkerGlobalScope === 'function' && globalThis instanceof WorkerGlobalScope ? 'worker' : 'window';
-    const sessionSeed = hashString(`${sessionId}:${origin}:${realm}:${fingerprint.canvas_hash || ''}`);
+    const sessionSeed = hashString(`${sessionId}:${origin}`);
     const originSeed = hashString(`${sessionId}:${origin}`);
     runtime.entropy = Object.freeze({
         sessionId,

@@ -23,10 +23,10 @@ use std::{
     sync::OnceLock,
 };
 
+use crate::keystore::{KeystoreConfig, KeystoreMode};
 use anyhow::{anyhow, Context, Result};
 use directories::ProjectDirs;
 use serde::Deserialize;
-use crate::keystore::{KeystoreConfig, KeystoreMode};
 
 const APP_QUALIFIER: &str = "io";
 const APP_ORGANIZATION: &str = "404";
@@ -42,6 +42,7 @@ static MANAGED_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 static MANAGED_CA_CERT_PATH: OnceLock<PathBuf> = OnceLock::new();
 static MANAGED_KEYSTORE_BLOB_PATH: OnceLock<PathBuf> = OnceLock::new();
 static MANAGED_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+static MANAGED_CONTROL_TOKEN_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 fn managed_data_dir() -> &'static PathBuf {
     MANAGED_DATA_DIR.get_or_init(|| {
@@ -50,7 +51,10 @@ fn managed_data_dir() -> &'static PathBuf {
         #[cfg(debug_assertions)]
         if let Some(directory) = std::env::var_os("STATIC_TEST_DATA_DIR") {
             let directory = PathBuf::from(directory);
-            assert!(directory.is_absolute(), "STATIC_TEST_DATA_DIR must be absolute");
+            assert!(
+                directory.is_absolute(),
+                "STATIC_TEST_DATA_DIR must be absolute"
+            );
             return directory;
         }
         ProjectDirs::from(APP_QUALIFIER, APP_ORGANIZATION, APP_NAME)
@@ -75,6 +79,15 @@ pub fn managed_keystore_blob_path() -> &'static Path {
 pub fn managed_cache_dir() -> &'static Path {
     MANAGED_CACHE_DIR
         .get_or_init(|| managed_data_dir().join(MANAGED_CACHE_RELATIVE_PATH))
+        .as_path()
+}
+
+/// Default per-install control token path. Production control authentication
+/// is mandatory, so configs without an explicit token path still use a
+/// generated owner-only token in the managed data directory.
+pub fn managed_control_token_path() -> &'static Path {
+    MANAGED_CONTROL_TOKEN_PATH
+        .get_or_init(|| managed_data_dir().join("control-token"))
         .as_path()
 }
 
@@ -150,6 +163,8 @@ impl StaticConfig {
                 },
             },
             pipeline: PipelineConfig {
+                tls_compatibility: false,
+                timezone: None,
                 advertised_storage: Default::default(),
                 profiles_path,
                 default_profile: None,
@@ -178,16 +193,32 @@ impl StaticConfig {
     }
 
     fn build_managed_tls_config(raw_tls: RawTlsConfig) -> Result<TlsConfig> {
-        Self::require_legacy_managed_path(raw_tls.ca_cert_path.as_deref(), LEGACY_MANAGED_CA_CERT_PATH, "tls.ca_cert_path")?;
-        Self::require_legacy_managed_path(raw_tls.ca_key_path.as_deref(), LEGACY_MANAGED_CA_KEY_PATH, "tls.ca_key_path")?;
-        Self::require_legacy_managed_path(raw_tls.cache_dir.as_deref(), LEGACY_MANAGED_CACHE_DIR, "tls.cache_dir")?;
+        Self::require_legacy_managed_path(
+            raw_tls.ca_cert_path.as_deref(),
+            LEGACY_MANAGED_CA_CERT_PATH,
+            "tls.ca_cert_path",
+        )?;
+        Self::require_legacy_managed_path(
+            raw_tls.ca_key_path.as_deref(),
+            LEGACY_MANAGED_CA_KEY_PATH,
+            "tls.ca_key_path",
+        )?;
+        Self::require_legacy_managed_path(
+            raw_tls.cache_dir.as_deref(),
+            LEGACY_MANAGED_CACHE_DIR,
+            "tls.cache_dir",
+        )?;
 
         Ok(TlsConfig {
             keystore: raw_tls.keystore,
         })
     }
 
-    fn require_legacy_managed_path(raw_path: Option<&Path>, expected: &str, field_name: &str) -> Result<()> {
+    fn require_legacy_managed_path(
+        raw_path: Option<&Path>,
+        expected: &str,
+        field_name: &str,
+    ) -> Result<()> {
         if let Some(path) = raw_path {
             if path != Path::new(expected) {
                 return Err(anyhow!(
@@ -305,6 +336,10 @@ impl Default for TlsConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PipelineConfig {
+    #[serde(default)]
+    pub tls_compatibility: bool,
+    #[serde(default)]
+    pub timezone: Option<String>,
     /// Explicit advertised browser storage; physical capacity is never queried.
     #[serde(default)]
     pub advertised_storage: crate::profile_overrides::StorageOverrides,
@@ -431,6 +466,8 @@ impl Default for TelemetryConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TelemetryMode {
+    /// No per-flow output or in-memory event history.
+    Off,
     /// Print structured, readable logs to stdout.
     Stdout,
     /// Emit JSON objects for ingestion systems.
@@ -439,6 +476,6 @@ pub enum TelemetryMode {
 
 impl Default for TelemetryMode {
     fn default() -> Self {
-        TelemetryMode::Stdout
+        TelemetryMode::Off
     }
 }

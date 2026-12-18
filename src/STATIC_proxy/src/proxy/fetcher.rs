@@ -17,33 +17,21 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 */
 
-use std::{
-    borrow::Cow,
-    collections::HashMap,
-    future::poll_fn,
-    pin::Pin,
-    sync::{Arc, RwLock},
-};
+use std::{future::poll_fn, pin::Pin};
 
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::header::{HeaderValue, CONTENT_LENGTH, HOST};
-use wreq::{
-    Client,
-    header::OrigHeaderMap,
-    http2::{
-        Http2Options, PseudoId, PseudoOrder, SettingId, SettingsOrder, StreamDependency,
-        StreamId,
-    },
-    redirect::Policy,
-    tls::{AlpnProtocol, AlpsProtocol, ExtensionType, KeyShare, TlsOptions, TlsVersion},
-};
-
+mod wire;
 use crate::{
     proxy::{BodyBuffer, Flow, RequestParts, ResponseParts},
     tls::profiles::{Http2Plan, ProfileTlsVersion, TlsClientPlan, TlsExtensionPlan},
 };
+use btls::ssl::{ExtensionType, KeyShare, SslVersion};
+use http2::frame::{PseudoId, PseudoOrder, SettingId, SettingsOrder, StreamDependency, StreamId};
+use wire::send_request;
+pub use wire::{DirectOriginFetcher, WireResponse};
 
 #[derive(Debug, Clone)]
 pub struct OriginTarget {
@@ -71,7 +59,7 @@ pub struct OriginResponse {
 
 #[derive(Debug)]
 pub struct StreamingOriginResponse {
-    pub response: wreq::Response,
+    pub response: WireResponse,
     pub upstream_protocol: String,
 }
 
@@ -94,66 +82,23 @@ pub trait OriginFetcher: Send + Sync {
     ) -> Result<StreamingOriginResponse>;
 }
 
-pub struct WreqOriginFetcher {
-    max_response_body_bytes: usize,
-    clients: RwLock<HashMap<TransportClientKey, Arc<Client>>>,
-}
-
-impl WreqOriginFetcher {
-    pub fn new(max_response_body_bytes: usize) -> Self {
-        Self {
-            max_response_body_bytes,
-            clients: RwLock::new(HashMap::new()),
-        }
-    }
-
-    fn cached_client(
-        &self,
-        request: &RequestParts,
-        tls_plan: Option<&TlsClientPlan>,
-        mode: UpstreamMode,
-    ) -> Result<Arc<Client>> {
-        let key = TransportClientKey::new(request, tls_plan, mode);
-
-        if let Some(client) = self
-            .clients
-            .read()
-            .map_err(|_| anyhow!("wreq client cache lock poisoned"))?
-            .get(&key)
-            .cloned()
-        {
-            return Ok(client);
-        }
-
-        let client = Arc::new(build_client(request.uri.scheme_str() != Some("http"), tls_plan, mode)?);
-
-        let mut clients = self
-            .clients
-            .write()
-            .map_err(|_| anyhow!("wreq client cache lock poisoned"))?;
-
-        Ok(clients.entry(key).or_insert_with(|| client).clone())
-    }
-}
-
-impl std::fmt::Debug for WreqOriginFetcher {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WreqOriginFetcher")
-            .field("max_response_body_bytes", &self.max_response_body_bytes)
-            .finish_non_exhaustive()
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TransportClientKey {
+    session: uuid::Uuid,
     is_https: bool,
     mode: UpstreamMode,
     tls_plan: Option<TlsClientPlan>,
 }
 
 impl TransportClientKey {
-    fn new(request: &RequestParts, tls_plan: Option<&TlsClientPlan>, mode: UpstreamMode) -> Self {
+    fn new(
+        request: &RequestParts,
+        tls_plan: Option<&TlsClientPlan>,
+        mode: UpstreamMode,
+        session: uuid::Uuid,
+    ) -> Self {
         Self {
+            session,
             is_https: request.uri.scheme_str() != Some("http"),
             mode,
             tls_plan: tls_plan.cloned(),
@@ -162,7 +107,7 @@ impl TransportClientKey {
 }
 
 #[async_trait]
-impl OriginFetcher for WreqOriginFetcher {
+impl OriginFetcher for DirectOriginFetcher {
     async fn fetch(
         &self,
         flow: &Flow,
@@ -170,7 +115,7 @@ impl OriginFetcher for WreqOriginFetcher {
         tls_plan: Option<TlsClientPlan>,
         mode: UpstreamMode,
     ) -> Result<OriginResponse> {
-        match attempt_fetch(
+        attempt_fetch(
             self,
             flow,
             target,
@@ -179,26 +124,6 @@ impl OriginFetcher for WreqOriginFetcher {
             self.max_response_body_bytes,
         )
         .await
-        {
-            Ok(origin) => Ok(origin),
-            Err(err) if should_retry_http1_only(tls_plan.as_ref(), mode, &err) => {
-                tracing::warn!(
-                    target = %format!("{}:{}", target.host, target.port),
-                    error = %format_args!("{err:#}"),
-                    "preferred HTTP/2 upstream fetch failed, retrying over HTTP/1.1"
-                );
-                attempt_fetch(
-                    self,
-                    flow,
-                    target,
-                    tls_plan.as_ref(),
-                    UpstreamMode::Http1Only,
-                    self.max_response_body_bytes,
-                )
-                .await
-            }
-            Err(err) => Err(err),
-        }
     }
 
     async fn fetch_streaming(
@@ -208,42 +133,12 @@ impl OriginFetcher for WreqOriginFetcher {
         tls_plan: Option<TlsClientPlan>,
         mode: UpstreamMode,
     ) -> Result<StreamingOriginResponse> {
-        match attempt_fetch_streaming(self, flow, target, tls_plan.as_ref(), mode).await {
-            Ok(origin) => Ok(origin),
-            Err(err) if should_retry_http1_only(tls_plan.as_ref(), mode, &err) => {
-                tracing::warn!(
-                    target = %format!("{}:{}", target.host, target.port),
-                    error = %format_args!("{err:#}"),
-                    "preferred HTTP/2 upstream fetch failed, retrying over HTTP/1.1"
-                );
-                attempt_fetch_streaming(
-                    self,
-                    flow,
-                    target,
-                    tls_plan.as_ref(),
-                    UpstreamMode::Http1Only,
-                )
-                .await
-            }
-            Err(err) => Err(err),
-        }
+        attempt_fetch_streaming(self, flow, target, tls_plan.as_ref(), mode).await
     }
-}
-
-fn should_retry_http1_only(
-    tls_plan: Option<&TlsClientPlan>,
-    mode: UpstreamMode,
-    _err: &anyhow::Error,
-) -> bool {
-    if mode != UpstreamMode::PreferHttp2 {
-        return false;
-    }
-
-    tls_plan.is_none()
 }
 
 async fn attempt_fetch(
-    fetcher: &WreqOriginFetcher,
+    fetcher: &DirectOriginFetcher,
     flow: &Flow,
     target: &OriginTarget,
     tls_plan: Option<&TlsClientPlan>,
@@ -262,7 +157,7 @@ async fn attempt_fetch(
 }
 
 async fn attempt_fetch_streaming(
-    fetcher: &WreqOriginFetcher,
+    fetcher: &DirectOriginFetcher,
     flow: &Flow,
     target: &OriginTarget,
     tls_plan: Option<&TlsClientPlan>,
@@ -277,224 +172,340 @@ async fn attempt_fetch_streaming(
     })
 }
 
-async fn send_request(
-    fetcher: &WreqOriginFetcher,
-    flow: &Flow,
-    target: &OriginTarget,
-    tls_plan: Option<&TlsClientPlan>,
-    mode: UpstreamMode,
-) -> Result<wreq::Response> {
-    let client = fetcher.cached_client(&flow.request, tls_plan, mode)?;
-    let request = build_request(client.as_ref(), flow, target, mode)?;
-    let mode_label = match mode {
-        UpstreamMode::Http1Only => "http1-only",
-        UpstreamMode::PreferHttp2 => "prefer-http2",
-    };
-    let response = request
-        .send()
-        .await
-        .with_context(|| {
-            format!(
-                "wreq fetch failed: method={} uri={} target={}:{} mode={}",
-                flow.request.method,
-                flow.request.uri,
-                target.host,
-                target.port,
-                mode_label,
-            )
-        })?;
-
-    Ok(response)
+use btls::{
+    ssl::{Ssl, SslConnector, SslMethod, SslOptions},
+    x509::{
+        store::{X509Store, X509StoreBuilder},
+        X509,
+    },
+};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlpnProtocol {
+    HTTP1,
+    HTTP2,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlpsProtocol {
+    HTTP2,
 }
 
-fn build_client(
-    is_https: bool,
-    tls_plan: Option<&TlsClientPlan>,
-    mode: UpstreamMode,
-) -> Result<Client> {
-    let mut builder = Client::builder()
-        .no_proxy()
-        .redirect(Policy::none())
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .no_zstd();
-
-    if let Some(tls_config) = tls_plan.map(|plan| build_tls_config(plan, mode)) {
-        builder = builder.tls_options(tls_config);
-    }
-
-    if mode != UpstreamMode::Http1Only && tls_plan.map(plan_supports_h2_upstream).unwrap_or(true) {
-        if let Some(http2_config) = tls_plan.and_then(|plan| plan.http2()).map(build_http2_config) {
-            builder = builder.http2_options(http2_config);
+/// Offline catalog check. Builds real SSL and H2 configurations without a
+/// socket, signing key, user browser, or persistent state.
+pub fn preflight_profile(profile: &serde_json::Value) -> Result<usize> {
+    use crate::tls::profiles::{plan_attempts_from_profile_with_alpn, validate_profile_coherence};
+    let warnings = validate_profile_coherence(profile);
+    anyhow::ensure!(
+        warnings.is_empty(),
+        "profile validation: {}",
+        warnings.join(", ")
+    );
+    let plans = plan_attempts_from_profile_with_alpn(profile, uuid::Uuid::nil(), None, 33)?;
+    anyhow::ensure!(
+        (1..=32).contains(&plans.len()),
+        "expected 1 to 32 TLS variants"
+    );
+    for plan in &plans {
+        origin_ssl(
+            "validation.invalid",
+            Some(plan),
+            UpstreamMode::PreferHttp2,
+            trust_store()?,
+        )
+        .with_context(|| format!("TLS variant {}", plan.variant_id()))?;
+        if let Some(h2) = plan.http2() {
+            build_http2_config(h2)?;
         }
     }
-
-    if is_https {
-        builder = builder.https_only(true);
-    }
-
-    if mode == UpstreamMode::Http1Only {
-        builder = builder.http1_only();
-    }
-
-    builder.build().context("failed to build wreq client")
+    Ok(plans.len())
 }
 
-fn build_tls_config(plan: &TlsClientPlan, mode: UpstreamMode) -> TlsOptions {
-    let alpn = select_alpn(plan, mode);
-    let mut builder = TlsOptions::builder()
-        .alpn_protocols(alpn.iter().copied())
-        .session_ticket(plan.session_ticket())
-        .pre_shared_key(plan.session_ticket())
-        .psk_dhe_ke(plan.psk_dhe_ke())
-        .renegotiation(plan.renegotiation())
-        .enable_ocsp_stapling(plan.enable_ocsp_stapling())
-        .enable_signed_cert_timestamps(plan.enable_signed_cert_timestamps())
-        .enable_ech_grease(plan.enable_ech_grease())
-        .min_tls_version(plan.min_tls_version().map(to_wreq_tls_version))
-        .max_tls_version(plan.max_tls_version().map(to_wreq_tls_version))
-        .grease_enabled(plan.grease_enabled())
-        .permute_extensions(plan.permute_extensions())
-        .preserve_tls13_cipher_list(plan.preserve_tls13_cipher_list())
-        .record_size_limit(plan.record_size_limit());
+fn trust_store() -> Result<&'static X509Store> {
+    static STORE: once_cell::sync::OnceCell<X509Store> = once_cell::sync::OnceCell::new();
+    STORE.get_or_try_init(|| {
+        let mut builder = X509StoreBuilder::new()?;
+        for root in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+            builder.add_cert(X509::from_der(root.as_ref())?)?;
+        }
+        Ok(builder.build())
+    })
+}
 
-    if let Some((alps, use_new_codepoint)) = select_alps(plan.extension_sequence(), &alpn) {
-        builder = builder.alps_protocols(alps);
-        if use_new_codepoint {
-            builder = builder.alps_use_new_codepoint(true);
+fn origin_ssl(
+    host: &str,
+    plan: Option<&TlsClientPlan>,
+    mode: UpstreamMode,
+    roots: &X509Store,
+) -> Result<Ssl> {
+    anyhow::ensure!(
+        !host.is_empty() && !host.contains('\0'),
+        "invalid origin name"
+    );
+    let mut builder = SslConnector::builder(SslMethod::tls())?;
+    builder.set_cert_store_ref(roots);
+    builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
+    let alpn = plan
+        .map(|p| select_alpn(p, mode))
+        .unwrap_or_else(|| vec![AlpnProtocol::HTTP1]);
+    let mut wire = Vec::new();
+    for proto in &alpn {
+        wire.extend_from_slice(match proto {
+            AlpnProtocol::HTTP1 => b"\x08http/1.1".as_slice(),
+            AlpnProtocol::HTTP2 => b"\x02h2".as_slice(),
+        });
+    }
+    builder.set_alpn_protos(&wire)?;
+    if let Some(p) = plan {
+        anyhow::ensure!(
+            p.supported_groups()
+                .iter()
+                .all(|g| to_direct_curve_name(g).is_some())
+                && p.key_share_order()
+                    .iter()
+                    .all(|g| to_direct_key_share(g).is_some()),
+            "unsupported TLS group or key share"
+        );
+        anyhow::ensure!(
+            p.alpn_protocols()
+                .iter()
+                .any(|s| s == "http/1.1" || (mode != UpstreamMode::Http1Only && s == "h2")),
+            "no compatible application protocol"
+        );
+        if let Some(min) = p.min_tls_version() {
+            builder.set_min_proto_version(Some(to_direct_tls_version(min)))?;
+        }
+        builder.set_max_proto_version(p.max_tls_version().map(to_direct_tls_version))?;
+        if !p.session_ticket() {
+            builder.set_options(SslOptions::NO_TICKET);
+        }
+        if !p.psk_dhe_ke() {
+            builder.set_options(SslOptions::NO_PSK_DHE_KE);
+        }
+        if !p.renegotiation() {
+            builder.set_options(SslOptions::NO_RENEGOTIATION);
+        }
+        if p.enable_ocsp_stapling() {
+            builder.enable_ocsp_stapling();
+        }
+        if p.enable_signed_cert_timestamps() {
+            builder.enable_signed_cert_timestamps();
+        }
+        if let Some(v) = p.grease_enabled() {
+            builder.set_grease_enabled(v);
+        }
+        if let Some(v) = p.record_size_limit() {
+            builder.set_record_size_limit(v);
+        }
+        if let Some(v) = p.delegated_credentials() {
+            builder.set_delegated_credentials(v)?;
+        }
+        builder.set_preserve_tls13_cipher_list(p.preserve_tls13_cipher_list());
+        if let Some(v) = cipher_list(p) {
+            builder
+                .set_strict_cipher_list(&v)
+                .context("profile cipher list")?;
+        }
+        if let Some(v) = sigalgs_list(p) {
+            builder.set_sigalgs_list(&v).context("profile signatures")?;
+        }
+        if let Some(v) = tls_curves_list(p) {
+            builder.set_curves_list(&v).context("profile groups")?;
+        }
+        let (order, unsupported) = to_direct_extension_permutation(p.extension_sequence());
+        anyhow::ensure!(
+            unsupported.is_empty(),
+            "unsupported TLS extensions: {unsupported:?}"
+        );
+        if !order.is_empty() {
+            builder
+                .set_extension_permutation(&order)
+                .context("profile extension order")?;
+        }
+        if let Some(v) = p.permute_extensions() {
+            builder.set_permute_extensions(v);
         }
     }
-
-    if let Some(value) = plan.delegated_credentials() {
-        builder = builder.delegated_credentials(Cow::Owned(value.to_string()));
+    let mut ssl = builder.build().configure()?.into_ssl(host)?;
+    if let Some(p) = plan {
+        ssl.set_enable_ech_grease(p.enable_ech_grease());
+        if let Some(v) = tls_key_shares(p) {
+            ssl.set_client_key_shares(&v)?;
+        }
+        if let Some((_, new)) = select_alps(p.extension_sequence(), &alpn) {
+            ssl.add_application_settings(b"h2")?;
+            ssl.set_alps_use_new_codepoint(new);
+        }
     }
+    Ok(ssl)
+}
 
-    if let Some(value) = cipher_list(plan) {
-        builder = builder.cipher_list(Cow::Owned(value));
+fn build_http2_config(plan: &Http2Plan) -> Result<http2::client::Builder> {
+    anyhow::ensure!(
+        plan.pseudo_header_order
+            .iter()
+            .all(|n| to_direct_pseudo_id(n).is_some())
+            && plan
+                .settings_order
+                .iter()
+                .all(|n| to_direct_setting_id(n).is_some()),
+        "unknown HTTP/2 order entry"
+    );
+    let mut builder = http2::client::Builder::new();
+    anyhow::ensure!(
+        plan.adaptive_window != Some(true),
+        "adaptive H2 overrides the fixed catalog windows"
+    );
+    anyhow::ensure!(
+        plan.initial_stream_id
+            .is_none_or(|n| n % 2 == 1 && n <= 0x7fffffff)
+            && plan
+                .max_frame_size
+                .is_none_or(|n| (16384..=16777215).contains(&n))
+            && plan.initial_window_size.is_none_or(|n| n <= 0x7fffffff)
+            && plan
+                .initial_connection_window_size
+                .is_none_or(|n| n <= 0x7fffffff)
+            && plan
+                .max_send_buffer_size
+                .is_none_or(|n| n > 0 && n <= u32::MAX as usize),
+        "invalid HTTP/2 limits"
+    );
+    if let Some(v) = plan.initial_stream_id {
+        builder.initial_stream_id(v);
     }
-
-    if let Some(value) = sigalgs_list(plan) {
-        builder = builder.sigalgs_list(Cow::Owned(value));
+    if let Some(v) = plan.initial_connection_window_size {
+        builder.initial_connection_window_size(v);
     }
-
-    if let Some(value) = tls_curves_list(plan) {
-        builder = builder.curves_list(Cow::Owned(value));
+    if let Some(v) = plan.initial_max_send_streams {
+        builder.initial_max_send_streams(v);
     }
-
-    if let Some(value) = tls_key_shares(plan) {
-        builder = builder.key_shares(Cow::Owned(value));
+    if let Some(v) = plan.header_table_size {
+        builder.header_table_size(v);
     }
-
-    let (extension_permutation, unsupported_extensions) =
-        to_wreq_extension_permutation(plan.extension_sequence());
-
-    if !extension_permutation.is_empty() {
-        builder = builder.extension_permutation(Cow::Owned(extension_permutation));
+    if let Some(v) = plan.max_concurrent_streams {
+        builder.max_concurrent_streams(v);
     }
-
-    if !unsupported_extensions.is_empty() {
-        tracing::debug!(
-            variant = plan.variant_id(),
-            ?unsupported_extensions,
-            "the current wreq adapter cannot model every TLS extension from the profile sequence; unsupported entries are omitted from explicit permutation"
+    if let Some(v) = plan.initial_window_size {
+        builder.initial_window_size(v);
+    }
+    if let Some(v) = plan.max_frame_size {
+        builder.max_frame_size(v);
+    }
+    if let Some(v) = plan.max_header_list_size {
+        builder.max_header_list_size(v);
+    }
+    if let Some(v) = plan.enable_push {
+        builder.enable_push(v);
+    }
+    if let Some(v) = plan.enable_connect_protocol {
+        builder.enable_connect_protocol(v);
+    }
+    if let Some(v) = plan.no_rfc7540_priorities {
+        builder.no_rfc7540_priorities(v);
+    }
+    if let Some(v) = plan.max_concurrent_reset_streams {
+        builder.max_concurrent_reset_streams(v);
+    }
+    if let Some(v) = plan.max_pending_accept_reset_streams {
+        builder.max_pending_accept_reset_streams(v);
+    }
+    if let Some(v) = plan.max_send_buffer_size {
+        builder.max_send_buffer_size(v);
+    }
+    if let Some(dep) = plan.headers_stream_dependency.as_ref() {
+        builder.headers_stream_dependency(to_direct_stream_dependency(dep));
+    }
+    if !plan.pseudo_header_order.is_empty() {
+        builder.headers_pseudo_order(
+            to_direct_pseudo_order(&plan.pseudo_header_order)
+                .context("invalid pseudo header order")?,
         );
     }
-
-    builder.build()
+    if !plan.settings_order.is_empty() {
+        builder.settings_order(
+            to_direct_settings_order(&plan.settings_order).context("invalid SETTINGS order")?,
+        );
+    }
+    Ok(builder)
 }
 
-fn build_http2_config(plan: &Http2Plan) -> Http2Options {
-    let mut builder = Http2Options::builder()
-        .initial_stream_id(plan.initial_stream_id)
-        .initial_connection_window_size(plan.initial_connection_window_size)
-        .initial_max_send_streams(plan.initial_max_send_streams)
-        .header_table_size(plan.header_table_size)
-        .max_concurrent_streams(plan.max_concurrent_streams)
-        .initial_window_size(plan.initial_window_size)
-        .max_frame_size(plan.max_frame_size);
-
-    if let Some(max_header_list_size) = plan.max_header_list_size {
-        builder = builder.max_header_list_size(max_header_list_size);
-    }
-
-    if let Some(enable_push) = plan.enable_push {
-        builder = builder.enable_push(enable_push);
-    }
-
-    if let Some(enable_connect_protocol) = plan.enable_connect_protocol {
-        builder = builder.enable_connect_protocol(enable_connect_protocol);
-    }
-
-    if let Some(no_rfc7540_priorities) = plan.no_rfc7540_priorities {
-        builder = builder.no_rfc7540_priorities(no_rfc7540_priorities);
-    }
-
-    if let Some(max_concurrent_reset_streams) = plan.max_concurrent_reset_streams {
-        builder = builder.max_concurrent_reset_streams(max_concurrent_reset_streams);
-    }
-
-    if let Some(max_pending_accept_reset_streams) = plan.max_pending_accept_reset_streams {
-        builder = builder.max_pending_accept_reset_streams(max_pending_accept_reset_streams);
-    }
-
-    if let Some(max_send_buffer_size) = plan.max_send_buffer_size {
-        builder = builder.max_send_buf_size(max_send_buffer_size);
-    }
-
-    if let Some(adaptive_window) = plan.adaptive_window {
-        builder = builder.adaptive_window(adaptive_window);
-    }
-
-    if let Some(dependency) = plan.headers_stream_dependency.as_ref() {
-        builder = builder.headers_stream_dependency(to_wreq_stream_dependency(dependency));
-    }
-
-    if let Some(order) = to_wreq_pseudo_order(&plan.pseudo_header_order) {
-        builder = builder.headers_pseudo_order(order);
-    }
-
-    if let Some(order) = to_wreq_settings_order(&plan.settings_order) {
-        builder = builder.settings_order(order);
-    }
-
-    builder.build()
-}
-
-fn build_request(
-    client: &Client,
+pub(super) async fn websocket_upgrade(
     flow: &Flow,
     target: &OriginTarget,
-    mode: UpstreamMode,
-) -> Result<wreq::RequestBuilder> {
-    let url = origin_url(&flow.request, target);
-    let method = flow.request.method.clone();
-    let headers = upstream_headers(&flow.request, &target.host, target.port, mode);
-    let mut request = client
-        .request(method, &url)
-        .default_headers(false)
-        .headers(headers.clone())
-        .orig_headers(header_order(&headers));
-
-    if mode == UpstreamMode::Http1Only {
-        request = request.version(http::Version::HTTP_11);
+    plan: Option<&TlsClientPlan>,
+) -> Result<WireResponse> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use rand::RngCore;
+    let mut headers = upstream_headers(
+        &flow.request,
+        &target.host,
+        target.port,
+        UpstreamMode::Http1Only,
+    );
+    headers.insert("connection", HeaderValue::from_static("Upgrade"));
+    headers.insert("upgrade", HeaderValue::from_static("websocket"));
+    headers.insert("sec-websocket-version", HeaderValue::from_static("13"));
+    if !headers.contains_key("sec-websocket-key") {
+        anyhow::ensure!(
+            flow.request.method == http::Method::CONNECT,
+            "missing WebSocket key"
+        );
+        let mut nonce = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        headers.insert(
+            "sec-websocket-key",
+            HeaderValue::from_str(&STANDARD.encode(nonce))?,
+        );
     }
-    if !flow.request.body.is_empty() {
-        request = request.body(flow.request.body.as_bytes().to_vec());
+    let key = headers["sec-websocket-key"].to_str()?;
+    anyhow::ensure!(STANDARD.decode(key)?.len() == 16, "invalid WebSocket key");
+    // RFC 6455 requires this digest for the Upgrade challenge.
+    use aws_lc_rs::digest::{digest, SHA1_FOR_LEGACY_USE_ONLY};
+    let challenge = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let expected = STANDARD.encode(digest(&SHA1_FOR_LEGACY_USE_ONLY, challenge.as_bytes()));
+    let mut request = flow.request.clone();
+    let path = request
+        .uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/");
+    request.uri = path.parse()?;
+    request.method = http::Method::GET;
+    request.body = BodyBuffer::default();
+    headers.remove(CONTENT_LENGTH);
+    let response = wire::upgrade_request(&request, target, plan, headers).await?;
+    if response.status() == http::StatusCode::SWITCHING_PROTOCOLS {
+        anyhow::ensure!(
+            response
+                .headers()
+                .get("sec-websocket-accept")
+                .and_then(|v| v.to_str().ok())
+                == Some(expected.as_str()),
+            "WebSocket challenge mismatch"
+        );
+        anyhow::ensure!(
+            response
+                .headers()
+                .get("upgrade")
+                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket")),
+            "wrong upstream upgrade protocol"
+        );
     }
-
-    Ok(request)
+    Ok(response)
 }
 
 fn origin_url(request: &RequestParts, target: &OriginTarget) -> String {
     let scheme = request.uri.scheme_str().unwrap_or("https");
-    let authority = if target.port == 443 {
-        target.host.clone()
-    } else if target.port == 80 && scheme == "http" {
-        target.host.clone()
+    let host = if target.host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{}]", target.host)
     } else {
-        format!("{}:{}", target.host, target.port)
+        target.host.clone()
     };
+    let authority =
+        if (target.port == 443 && scheme == "https") || (target.port == 80 && scheme == "http") {
+            host
+        } else {
+            format!("{}:{}", host, target.port)
+        };
     let path = request
         .uri
         .path_and_query()
@@ -522,6 +533,15 @@ fn upstream_headers(
 ) -> http::HeaderMap {
     let mut headers = request.headers.clone();
 
+    for value in request.headers.get_all("connection") {
+        for name in value.as_bytes().split(|b| *b == b',') {
+            if let Ok(name) = http::HeaderName::from_bytes(name.trim_ascii()) {
+                headers.remove(name);
+            }
+        }
+    }
+    headers.remove("trailer");
+    headers.remove("te");
     for header in REQUEST_HOP_BY_HOP_HEADERS {
         headers.remove(*header);
     }
@@ -566,18 +586,14 @@ fn reconcile_request_body_headers(headers: &mut http::HeaderMap, request: &Reque
             headers.insert(CONTENT_LENGTH, value);
         }
         Err(err) => {
-            tracing::warn!(len = request.body.len(), ?err, "failed to normalize request Content-Length after body mutation");
+            tracing::warn!(
+                len = request.body.len(),
+                ?err,
+                "failed to normalize request Content-Length after body mutation"
+            );
             headers.remove(CONTENT_LENGTH);
         }
     }
-}
-
-fn header_order(headers: &http::HeaderMap) -> OrigHeaderMap {
-    let mut ordered = OrigHeaderMap::with_capacity(headers.len());
-    for name in headers.keys() {
-        ordered.insert(name.clone());
-    }
-    ordered
 }
 
 async fn buffer_response_body<B>(body: &mut B, max_response_body_bytes: usize) -> Result<BodyBuffer>
@@ -589,13 +605,20 @@ where
     while let Some(frame) = poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await {
         let frame = frame.context("failed to buffer upstream response body")?;
         if let Ok(chunk) = frame.into_data() {
-            buffered.push_bytes_limited(&chunk, max_response_body_bytes, "upstream response body")?;
+            buffered.push_bytes_limited(
+                &chunk,
+                max_response_body_bytes,
+                "upstream response body",
+            )?;
         }
     }
     Ok(buffered)
 }
 
-async fn response_into_parts(mut response: wreq::Response, max_response_body_bytes: usize) -> Result<ResponseParts> {
+pub(super) async fn response_into_parts(
+    mut response: WireResponse,
+    max_response_body_bytes: usize,
+) -> Result<ResponseParts> {
     let status = response.status();
     let version = response.version();
     if let Some(content_length) = response
@@ -637,10 +660,10 @@ fn cipher_list(plan: &TlsClientPlan) -> Option<String> {
     }
 }
 
-fn to_wreq_tls_version(version: ProfileTlsVersion) -> TlsVersion {
+fn to_direct_tls_version(version: ProfileTlsVersion) -> SslVersion {
     match version {
-        ProfileTlsVersion::Tls12 => TlsVersion::TLS_1_2,
-        ProfileTlsVersion::Tls13 => TlsVersion::TLS_1_3,
+        ProfileTlsVersion::Tls12 => SslVersion::TLS1_2,
+        ProfileTlsVersion::Tls13 => SslVersion::TLS1_3,
     }
 }
 
@@ -685,15 +708,15 @@ fn sigalgs_list(plan: &TlsClientPlan) -> Option<String> {
 }
 
 fn tls_curves_list(plan: &TlsClientPlan) -> Option<String> {
-    let groups = if !plan.key_share_order().is_empty() {
-        plan.key_share_order()
-    } else {
+    let groups = if !plan.supported_groups().is_empty() {
         plan.supported_groups()
+    } else {
+        plan.key_share_order()
     };
 
     let curves = groups
         .iter()
-        .filter_map(|group| to_wreq_curve_name(group))
+        .filter_map(|group| to_direct_curve_name(group))
         .collect::<Vec<_>>();
 
     if curves.is_empty() {
@@ -707,7 +730,7 @@ fn tls_key_shares(plan: &TlsClientPlan) -> Option<Vec<KeyShare>> {
     let key_shares = plan
         .key_share_order()
         .iter()
-        .filter_map(|group| to_wreq_key_share(group))
+        .filter_map(|group| to_direct_key_share(group))
         .collect::<Vec<_>>();
 
     if key_shares.is_empty() {
@@ -721,9 +744,11 @@ fn select_alps(
     extension_sequence: &[TlsExtensionPlan],
     alpn: &[AlpnProtocol],
 ) -> Option<(Vec<AlpsProtocol>, bool)> {
-    let application_settings = extension_sequence
-        .iter()
-        .find(|extension| extension.name().eq_ignore_ascii_case("application_settings"));
+    let application_settings = extension_sequence.iter().find(|extension| {
+        extension
+            .name()
+            .eq_ignore_ascii_case("application_settings")
+    });
 
     let Some(application_settings) = application_settings else {
         return None;
@@ -742,12 +767,14 @@ fn select_alps(
     ))
 }
 
-fn to_wreq_extension_permutation(sequence: &[TlsExtensionPlan]) -> (Vec<ExtensionType>, Vec<String>) {
+fn to_direct_extension_permutation(
+    sequence: &[TlsExtensionPlan],
+) -> (Vec<ExtensionType>, Vec<String>) {
     let mut mapped = Vec::new();
     let mut unsupported = Vec::new();
 
     for extension in sequence {
-        match to_wreq_extension_type(extension) {
+        match to_direct_extension_type(extension) {
             Some(extension_type) => mapped.push(extension_type),
             None if extension.name().eq_ignore_ascii_case("grease") => {}
             None => unsupported.push(extension.name().to_string()),
@@ -757,7 +784,7 @@ fn to_wreq_extension_permutation(sequence: &[TlsExtensionPlan]) -> (Vec<Extensio
     (mapped, unsupported)
 }
 
-fn to_wreq_extension_type(extension: &TlsExtensionPlan) -> Option<ExtensionType> {
+fn to_direct_extension_type(extension: &TlsExtensionPlan) -> Option<ExtensionType> {
     if extension.name().eq_ignore_ascii_case("grease") {
         return None;
     }
@@ -766,7 +793,10 @@ fn to_wreq_extension_type(extension: &TlsExtensionPlan) -> Option<ExtensionType>
         return Some(ExtensionType::PADDING);
     }
 
-    if extension.name().eq_ignore_ascii_case("application_settings") {
+    if extension
+        .name()
+        .eq_ignore_ascii_case("application_settings")
+    {
         return Some(ExtensionType::APPLICATION_SETTINGS);
     }
 
@@ -797,16 +827,14 @@ fn to_wreq_extension_type(extension: &TlsExtensionPlan) -> Option<ExtensionType>
         "signature_algorithms" => Some(ExtensionType::SIGNATURE_ALGORITHMS),
         "psk_key_exchange_modes" => Some(ExtensionType::PSK_KEY_EXCHANGE_MODES),
         "record_size_limit" => Some(ExtensionType::RECORD_SIZE_LIMIT),
-        "compress_certificate" | "certificate_compression" => {
-            Some(ExtensionType::CERT_COMPRESSION)
-        }
+        "compress_certificate" | "certificate_compression" => Some(ExtensionType::CERT_COMPRESSION),
         "encrypted_client_hello" | "ech" => Some(ExtensionType::ENCRYPTED_CLIENT_HELLO),
         "padding" => Some(ExtensionType::PADDING),
         _ => None,
     }
 }
 
-fn to_wreq_curve_name(name: &str) -> Option<&'static str> {
+fn to_direct_curve_name(name: &str) -> Option<&'static str> {
     match name.to_ascii_lowercase().as_str() {
         "x25519" => Some("X25519"),
         "secp256r1" | "p256" => Some("P-256"),
@@ -814,13 +842,13 @@ fn to_wreq_curve_name(name: &str) -> Option<&'static str> {
         "secp521r1" | "p521" => Some("P-521"),
         "x25519mlkem768" => Some("X25519MLKEM768"),
         other => {
-            tracing::debug!(curve = other, "unsupported wreq curve in profile");
+            tracing::debug!(curve = other, "unsupported direct curve in profile");
             None
         }
     }
 }
 
-fn to_wreq_key_share(name: &str) -> Option<KeyShare> {
+fn to_direct_key_share(name: &str) -> Option<KeyShare> {
     match name.to_ascii_lowercase().as_str() {
         "x25519" => Some(KeyShare::X25519),
         "secp256r1" | "p256" => Some(KeyShare::P256),
@@ -828,13 +856,13 @@ fn to_wreq_key_share(name: &str) -> Option<KeyShare> {
         "secp521r1" | "p521" => Some(KeyShare::P521),
         "x25519mlkem768" => Some(KeyShare::X25519_MLKEM768),
         other => {
-            tracing::debug!(curve = other, "unsupported wreq key share in profile");
+            tracing::debug!(curve = other, "unsupported direct key share in profile");
             None
         }
     }
 }
 
-fn to_wreq_stream_dependency(
+fn to_direct_stream_dependency(
     dependency: &crate::tls::profiles::Http2StreamDependencyPlan,
 ) -> StreamDependency {
     let stream_id = if dependency.stream_id == 0 {
@@ -843,10 +871,14 @@ fn to_wreq_stream_dependency(
         StreamId::from(dependency.stream_id)
     };
 
-    StreamDependency::new(stream_id, dependency.weight.saturating_sub(1), dependency.exclusive)
+    StreamDependency::new(
+        stream_id,
+        dependency.weight.saturating_sub(1),
+        dependency.exclusive,
+    )
 }
 
-fn to_wreq_pseudo_id(name: &str) -> Option<PseudoId> {
+fn to_direct_pseudo_id(name: &str) -> Option<PseudoId> {
     match name.to_ascii_lowercase().as_str() {
         "method" => Some(PseudoId::Method),
         "scheme" => Some(PseudoId::Scheme),
@@ -855,13 +887,16 @@ fn to_wreq_pseudo_id(name: &str) -> Option<PseudoId> {
         "protocol" => Some(PseudoId::Protocol),
         "status" => Some(PseudoId::Status),
         other => {
-            tracing::debug!(pseudo = other, "unsupported wreq pseudo-header id in profile");
+            tracing::debug!(
+                pseudo = other,
+                "unsupported direct pseudo-header id in profile"
+            );
             None
         }
     }
 }
 
-fn to_wreq_setting_id(name: &str) -> Option<SettingId> {
+fn to_direct_setting_id(name: &str) -> Option<SettingId> {
     match name.to_ascii_lowercase().as_str() {
         "header_table_size" => Some(SettingId::HeaderTableSize),
         "enable_push" => Some(SettingId::EnablePush),
@@ -872,32 +907,35 @@ fn to_wreq_setting_id(name: &str) -> Option<SettingId> {
         "enable_connect_protocol" => Some(SettingId::EnableConnectProtocol),
         "no_rfc7540_priorities" => Some(SettingId::NoRfc7540Priorities),
         other => {
-            tracing::debug!(setting = other, "unsupported wreq HTTP/2 setting id in profile");
+            tracing::debug!(
+                setting = other,
+                "unsupported direct HTTP/2 setting id in profile"
+            );
             None
         }
     }
 }
 
-fn to_wreq_pseudo_order(order: &[String]) -> Option<PseudoOrder> {
+fn to_direct_pseudo_order(order: &[String]) -> Option<PseudoOrder> {
     if order.is_empty() {
         return None;
     }
 
     Some(
         PseudoOrder::builder()
-            .extend(order.iter().filter_map(|name| to_wreq_pseudo_id(name)))
+            .extend(order.iter().filter_map(|name| to_direct_pseudo_id(name)))
             .build(),
     )
 }
 
-fn to_wreq_settings_order(order: &[String]) -> Option<SettingsOrder> {
+fn to_direct_settings_order(order: &[String]) -> Option<SettingsOrder> {
     if order.is_empty() {
         return None;
     }
 
     Some(
         SettingsOrder::builder()
-            .extend(order.iter().filter_map(|name| to_wreq_setting_id(name)))
+            .extend(order.iter().filter_map(|name| to_direct_setting_id(name)))
             .build(),
     )
 }
@@ -905,26 +943,26 @@ fn to_wreq_settings_order(order: &[String]) -> Option<SettingsOrder> {
 #[cfg(test)]
 mod tests {
     use super::{
-        TransportClientKey, buffer_response_body, build_http2_config, origin_url,
-        plan_supports_h2_upstream, select_alpn, select_alps, should_retry_http1_only,
-        tls_key_shares, to_wreq_extension_permutation, to_wreq_pseudo_id,
-        to_wreq_setting_id, to_wreq_stream_dependency, upstream_headers,
-        OriginTarget, UpstreamMode,
+        buffer_response_body, build_http2_config, origin_url, plan_supports_h2_upstream,
+        select_alpn, select_alps, tls_key_shares, to_direct_extension_permutation,
+        to_direct_pseudo_id, to_direct_setting_id, to_direct_stream_dependency, upstream_headers,
+        OriginTarget, TransportClientKey, UpstreamMode,
+    };
+    use super::{
+        AlpnProtocol, AlpsProtocol, ExtensionType, KeyShare, PseudoId, SettingId, StreamDependency,
+        StreamId,
     };
     use crate::proxy::{BodyBuffer, RequestParts};
+    use crate::tls::profiles::{
+        Http2Plan, Http2StreamDependencyPlan, TlsClientPlan, TlsExtensionPlan,
+    };
     use bytes::Bytes;
-    use crate::tls::profiles::{Http2Plan, Http2StreamDependencyPlan, TlsClientPlan, TlsExtensionPlan};
     use http::header::{CONTENT_LENGTH, HOST};
     use http::{HeaderMap, HeaderValue, Method, Uri, Version};
     use http_body::{Body, Frame, SizeHint};
     use std::collections::VecDeque;
     use std::pin::Pin;
     use std::task::{Context, Poll};
-    use wreq::{
-        http2::{PseudoId, SettingId, StreamDependency, StreamId},
-        tls::{AlpnProtocol, AlpsProtocol, ExtensionType, KeyShare},
-    };
-
     #[derive(Default)]
     struct TestBody {
         frames: VecDeque<Result<Frame<Bytes>, std::io::Error>>,
@@ -961,6 +999,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shipped_plans_build_real_ssl_objects() {
+        for raw in [
+            include_str!("../../profiles/firefox-windows.json"),
+            include_str!("../../profiles/chrome-windows.json"),
+            include_str!("../../profiles/edge-windows.json"),
+        ] {
+            let profile = serde_json::from_str(raw).unwrap();
+            let plans = crate::tls::profiles::plan_attempts_from_profile_with_alpn(
+                &profile,
+                uuid::Uuid::nil(),
+                None,
+                32,
+            )
+            .unwrap();
+            assert!(!plans.is_empty());
+            for plan in plans {
+                for mode in [UpstreamMode::Http1Only, UpstreamMode::PreferHttp2] {
+                    super::origin_ssl(
+                        "origin.test",
+                        Some(&plan),
+                        mode,
+                        super::trust_store().unwrap(),
+                    )
+                    .unwrap_or_else(|e| panic!("{}: {e:#}", plan.variant_id()));
+                }
+                if let Some(h2) = plan.http2() {
+                    super::build_http2_config(h2).unwrap();
+                }
+            }
+        }
+    }
+
     fn sample_tls_plan(alpn: Vec<&str>) -> TlsClientPlan {
         TlsClientPlan::test_fixture(alpn.into_iter().map(str::to_string).collect())
     }
@@ -969,8 +1040,14 @@ mod tests {
     fn select_alpn_prefers_http2_and_http11_only() {
         let plan = sample_tls_plan(vec!["h3", "h2", "http/1.1"]);
 
-        assert_eq!(select_alpn(&plan, UpstreamMode::PreferHttp2), vec![AlpnProtocol::HTTP2, AlpnProtocol::HTTP1]);
-        assert_eq!(select_alpn(&plan, UpstreamMode::Http1Only), vec![AlpnProtocol::HTTP1]);
+        assert_eq!(
+            select_alpn(&plan, UpstreamMode::PreferHttp2),
+            vec![AlpnProtocol::HTTP2, AlpnProtocol::HTTP1]
+        );
+        assert_eq!(
+            select_alpn(&plan, UpstreamMode::Http1Only),
+            vec![AlpnProtocol::HTTP1]
+        );
     }
 
     #[test]
@@ -982,19 +1059,36 @@ mod tests {
         assert!(!plan_supports_h2_upstream(&h1_plan));
     }
 
-    #[test]
-    fn http2_retry_applies_only_without_a_tls_plan() {
-        let h2_plan = TlsClientPlan::test_fixture(vec!["h2".into(), "http/1.1".into()]);
-        let retryable = anyhow::Error::new(std::io::Error::new(
-            std::io::ErrorKind::ConnectionReset,
-            "reset by peer",
-        ));
-        let non_retryable = anyhow::anyhow!("certificate mismatch");
-
-        assert!(should_retry_http1_only(None, UpstreamMode::PreferHttp2, &non_retryable));
-        assert!(!should_retry_http1_only(Some(&h2_plan), UpstreamMode::PreferHttp2, &retryable));
-        assert!(!should_retry_http1_only(Some(&h2_plan), UpstreamMode::PreferHttp2, &non_retryable));
-        assert!(!should_retry_http1_only(Some(&h2_plan), UpstreamMode::Http1Only, &retryable));
+    #[tokio::test]
+    async fn ambiguous_post_is_sent_once() {
+        use super::{DirectOriginFetcher, OriginFetcher};
+        use tokio::{
+            io::AsyncReadExt,
+            net::TcpListener,
+            time::{timeout, Duration},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = [0; 4096];
+            let n = stream.read(&mut bytes).await.unwrap();
+            assert!(bytes[..n].starts_with(b"POST "));
+            drop(stream);
+            assert!(timeout(Duration::from_millis(500), listener.accept())
+                .await
+                .is_err());
+        });
+        let mut flow = crate::proxy::flow::Flow::new(Default::default());
+        flow.request.method = http::Method::POST;
+        flow.request.uri = format!("http://127.0.0.1:{port}/write").parse().unwrap();
+        let client = DirectOriginFetcher::new(1024);
+        let target = OriginTarget::new("127.0.0.1".into(), port);
+        assert!(client
+            .fetch(&flow, &target, None, UpstreamMode::PreferHttp2)
+            .await
+            .is_err());
+        server.await.unwrap();
     }
 
     #[test]
@@ -1015,7 +1109,12 @@ mod tests {
             max_pending_accept_reset_streams: Some(4),
             max_send_buffer_size: Some(131072),
             adaptive_window: Some(false),
-            pseudo_header_order: vec!["method".into(), "path".into(), "authority".into(), "scheme".into()],
+            pseudo_header_order: vec![
+                "method".into(),
+                "path".into(),
+                "authority".into(),
+                "scheme".into(),
+            ],
             settings_order: vec![
                 "header_table_size".into(),
                 "enable_push".into(),
@@ -1033,15 +1132,21 @@ mod tests {
     }
 
     #[test]
-    fn wreq6_pseudo_and_setting_ids_map_from_profile_names() {
-        assert_eq!(to_wreq_pseudo_id("method"), Some(PseudoId::Method));
-        assert_eq!(to_wreq_pseudo_id("scheme"), Some(PseudoId::Scheme));
-        assert_eq!(to_wreq_setting_id("enable_connect_protocol"), Some(SettingId::EnableConnectProtocol));
-        assert_eq!(to_wreq_setting_id("no_rfc7540_priorities"), Some(SettingId::NoRfc7540Priorities));
+    fn direct_pseudo_and_setting_ids_map_from_profile_names() {
+        assert_eq!(to_direct_pseudo_id("method"), Some(PseudoId::Method));
+        assert_eq!(to_direct_pseudo_id("scheme"), Some(PseudoId::Scheme));
+        assert_eq!(
+            to_direct_setting_id("enable_connect_protocol"),
+            Some(SettingId::EnableConnectProtocol)
+        );
+        assert_eq!(
+            to_direct_setting_id("no_rfc7540_priorities"),
+            Some(SettingId::NoRfc7540Priorities)
+        );
     }
 
     #[test]
-    fn stream_dependency_weight_maps_to_the_wire_value_expected_by_wreq() {
+    fn stream_dependency_weight_maps_to_the_wire_value_expected_by_direct() {
         let dependency = Http2StreamDependencyPlan {
             stream_id: 0,
             weight: 220,
@@ -1049,13 +1154,13 @@ mod tests {
         };
 
         assert_eq!(
-            to_wreq_stream_dependency(&dependency),
+            to_direct_stream_dependency(&dependency),
             StreamDependency::new(StreamId::ZERO, 219, true)
         );
     }
 
     #[test]
-    fn build_http2_config_preserves_supported_wreq6_fields() {
+    fn build_http2_config_preserves_supported_direct_fields() {
         let plan = Http2Plan {
             initial_stream_id: Some(1),
             initial_window_size: Some(65535),
@@ -1072,7 +1177,12 @@ mod tests {
             max_pending_accept_reset_streams: Some(4),
             max_send_buffer_size: Some(131072),
             adaptive_window: Some(false),
-            pseudo_header_order: vec!["method".into(), "path".into(), "authority".into(), "scheme".into()],
+            pseudo_header_order: vec![
+                "method".into(),
+                "path".into(),
+                "authority".into(),
+                "scheme".into(),
+            ],
             settings_order: vec![
                 "header_table_size".into(),
                 "enable_push".into(),
@@ -1086,14 +1196,13 @@ mod tests {
             headers_stream_dependency: None,
         };
 
-        let options = build_http2_config(&plan);
-
-        assert_eq!(options.initial_stream_id, Some(1));
-        assert_eq!(options.initial_max_send_streams, 100);
-        assert_eq!(options.enable_connect_protocol, Some(true));
-        assert_eq!(options.no_rfc7540_priorities, Some(true));
-        assert!(options.headers_pseudo_order.is_some());
-        assert!(options.settings_order.is_some());
+        build_http2_config(&plan).unwrap();
+        let mut invalid = plan;
+        invalid.adaptive_window = Some(true);
+        assert!(build_http2_config(&invalid).is_err());
+        invalid.adaptive_window = None;
+        invalid.max_frame_size = Some(1);
+        assert!(build_http2_config(&invalid).is_err());
     }
 
     #[test]
@@ -1102,7 +1211,10 @@ mod tests {
             .clone_with_alpn(vec!["h2".into(), "http/1.1".into()])
             .with_key_share_order(vec!["x25519".into(), "secp256r1".into()]);
 
-        assert_eq!(tls_key_shares(&plan), Some(vec![KeyShare::X25519, KeyShare::P256]));
+        assert_eq!(
+            tls_key_shares(&plan),
+            Some(vec![KeyShare::X25519, KeyShare::P256])
+        );
     }
 
     #[test]
@@ -1118,14 +1230,24 @@ mod tests {
         let h1_only = plan.clone_with_alpn(vec!["http/1.1".into()]);
 
         assert_ne!(
-            TransportClientKey::new(&request, Some(&plan), UpstreamMode::PreferHttp2),
-            TransportClientKey::new(&request, Some(&h1_only), UpstreamMode::PreferHttp2)
+            TransportClientKey::new(
+                &request,
+                Some(&plan),
+                UpstreamMode::PreferHttp2,
+                uuid::Uuid::nil()
+            ),
+            TransportClientKey::new(
+                &request,
+                Some(&h1_only),
+                UpstreamMode::PreferHttp2,
+                uuid::Uuid::nil()
+            )
         );
     }
 
     #[test]
-    fn tls_extension_sequence_maps_to_wreq_permutation() {
-        let (mapped, unsupported) = to_wreq_extension_permutation(&[
+    fn tls_extension_sequence_maps_to_direct_permutation() {
+        let (mapped, unsupported) = to_direct_extension_permutation(&[
             TlsExtensionPlan::from_parts(Some(0x6a6a), "grease"),
             TlsExtensionPlan::from_parts(Some(0x0000), "server_name"),
             TlsExtensionPlan::from_parts(Some(0x445c), "application_settings"),
@@ -1148,7 +1270,10 @@ mod tests {
     #[test]
     fn application_settings_enables_alps_for_selected_h2() {
         let alps = select_alps(
-            &[TlsExtensionPlan::from_parts(Some(0x445c), "application_settings")],
+            &[TlsExtensionPlan::from_parts(
+                Some(0x445c),
+                "application_settings",
+            )],
             &[AlpnProtocol::HTTP2, AlpnProtocol::HTTP1],
         )
         .expect("alps should be enabled when application_settings is requested");
@@ -1160,7 +1285,10 @@ mod tests {
     #[test]
     fn application_settings_does_not_enable_alps_for_http1_only() {
         let alps = select_alps(
-            &[TlsExtensionPlan::from_parts(Some(0x445c), "application_settings")],
+            &[TlsExtensionPlan::from_parts(
+                Some(0x445c),
+                "application_settings",
+            )],
             &[AlpnProtocol::HTTP1],
         );
 
@@ -1220,7 +1348,9 @@ mod tests {
             .await
             .expect_err("oversized buffered body should fail");
 
-        assert!(err.to_string().contains("upstream response body exceeds configured limit"));
+        assert!(err
+            .to_string()
+            .contains("upstream response body exceeds configured limit"));
     }
 
     #[tokio::test]
@@ -1244,16 +1374,97 @@ mod tests {
             body: BodyBuffer::default(),
         };
 
-        let url = origin_url(&request, &OriginTarget::new("detectportal.firefox.com".to_string(), 80));
+        let url = origin_url(
+            &request,
+            &OriginTarget::new("detectportal.firefox.com".to_string(), 80),
+        );
 
         assert_eq!(url, "http://detectportal.firefox.com/canonical.html");
     }
-
 }
 
 pub fn plan_supports_h2_upstream(plan: &TlsClientPlan) -> bool {
-    plan
-        .alpn_protocols()
+    plan.alpn_protocols()
         .iter()
         .any(|value| value.eq_ignore_ascii_case("h2"))
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+    use std::sync::Arc;
+    use tokio::io::duplex;
+
+    async fn negotiate(
+        host: &str,
+        trusted: bool,
+        mode: UpstreamMode,
+        raw: &str,
+    ) -> Result<Vec<u8>> {
+        crate::ensure_rustls_crypto_provider()?;
+        let mut ca = rcgen::CertificateParams::default();
+        ca.distinguished_name
+            .push(rcgen::DnType::CommonName, "Fixture Trust Anchor");
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        let issuer = rcgen::Certificate::from_params(ca)?;
+        let leaf = rcgen::generate_simple_self_signed(vec!["origin.test".into()])?;
+        let mut server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(
+                    leaf.serialize_der_with_signer(&issuer)?,
+                )],
+                PrivatePkcs8KeyDer::from(leaf.serialize_private_key_der()).into(),
+            )?;
+        server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let mut roots = X509StoreBuilder::new()?;
+        if trusted {
+            roots.add_cert(X509::from_der(&issuer.serialize_der()?)?)?;
+        }
+        let profile = serde_json::from_str(raw)?;
+        let plan = crate::tls::profiles::plan_from_profile(&profile, uuid::Uuid::nil())?.unwrap();
+        let ssl = origin_ssl(host, Some(&plan), mode, &roots.build())?;
+        let (client, server) = duplex(131072);
+        let mut client = tokio_btls::SslStream::new(ssl, client)?;
+        let handshake = tokio::spawn(acceptor.accept(server));
+        Pin::new(&mut client).connect().await?;
+        let accepted = handshake.await??;
+        let alpn = client.ssl().selected_alpn_protocol().unwrap().to_vec();
+        assert_eq!(accepted.get_ref().1.alpn_protocol(), Some(alpn.as_slice()));
+        Ok(alpn)
+    }
+
+    #[tokio::test]
+    async fn real_handshakes_verify_trust_name_and_negotiated_protocol() {
+        for raw in [
+            include_str!("../../profiles/firefox-windows.json"),
+            include_str!("../../profiles/chrome-windows.json"),
+            include_str!("../../profiles/edge-windows.json"),
+        ] {
+            assert_eq!(
+                negotiate("origin.test", true, UpstreamMode::PreferHttp2, raw)
+                    .await
+                    .unwrap(),
+                b"h2"
+            );
+            assert_eq!(
+                negotiate("origin.test", true, UpstreamMode::Http1Only, raw)
+                    .await
+                    .unwrap(),
+                b"http/1.1"
+            );
+            assert!(
+                negotiate("other.test", true, UpstreamMode::PreferHttp2, raw)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                negotiate("origin.test", false, UpstreamMode::PreferHttp2, raw)
+                    .await
+                    .is_err()
+            );
+        }
+    }
 }

@@ -85,7 +85,7 @@ export function startRuntime(rawConfig, initializeChild) {
             blobDataWorkers: 'unsupported', preexistingWorkers: 'unsupported', audioWorklet: 'unsupported',
         });
         const modules = [
-            ['navigator', true, installNavigator], ['screen', true, installScreen],
+            ['navigator', policy.navigatorEnabled, installNavigator], ['screen', policy.screenEnabled, installScreen],
             ['fontMetrics', policy.fontMetricsEnabled, installFontMetrics], ['plugins', policy.pluginEnabled, installPlugins],
             ['performance', policy.performanceEnabled, installPerformance], ['timezone', policy.timezoneEnabled, installTimezone],
             ['permissions', policy.permissionsEnabled, installPermissions], ['notifications', policy.notificationsEnabled, installNotifications],

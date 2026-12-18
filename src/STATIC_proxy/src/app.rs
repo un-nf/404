@@ -25,8 +25,7 @@ use tokio::sync::watch;
 use crate::{
     config::StaticConfig,
     control::{ControlMode, ControlPlane},
-    ebpf,
-    proxy::{stages::{ProfileStore, StagePipeline}, OriginFetcher, ProxyServer, WreqOriginFetcher},
+    proxy::{stages::{ProfileStore, StagePipeline}, OriginFetcher, ProxyServer, DirectOriginFetcher},
     telemetry::TelemetrySink,
     tls::cert::TlsProvider,
 };
@@ -57,10 +56,11 @@ impl StaticApp {
     pub async fn new(config: StaticConfig, mode: RunMode) -> Result<Self> {
         let ready = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let profile_store = ProfileStore::load_with_overrides(
+        let profile_store = ProfileStore::load_configured(
             config.pipeline.profiles_path.clone(),
             config.pipeline.default_profile.clone(),
             config.pipeline.advertised_storage.clone(),
+            config.pipeline.timezone.clone(),
         )?;
         if let Some(profile) = profile_store.active_profile_config() {
             if let Some(fp) = profile.get("fingerprint") {
@@ -85,7 +85,6 @@ impl StaticApp {
             ));
         }
 
-        ebpf::sync_profile_store(&profile_store);
 
         let server = match mode {
             RunMode::Proxy => {
@@ -93,7 +92,7 @@ impl StaticApp {
                 let tls = Arc::new(TlsProvider::new(config.tls.clone()).await?);
                 let pipeline = StagePipeline::build(&config.pipeline, telemetry.clone(), profile_store.clone())?;
                 let body_limits = config.pipeline.body_limits.clone();
-                let fetcher: Arc<dyn OriginFetcher> = Arc::new(WreqOriginFetcher::new(
+                let fetcher: Arc<dyn OriginFetcher> = Arc::new(DirectOriginFetcher::new(
                     body_limits.max_response_body_bytes,
                 ));
 
@@ -112,7 +111,8 @@ impl StaticApp {
             RunMode::ControlOnly => None,
         };
 
-        let control = ControlPlane::new(config, mode.control_mode(), ready, shutdown_tx, profile_store);
+        let control =
+            ControlPlane::new(config, mode.control_mode(), ready, shutdown_tx, profile_store)?;
 
         Ok(Self { control, server })
     }

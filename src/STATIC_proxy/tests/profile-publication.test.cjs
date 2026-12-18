@@ -12,7 +12,11 @@ test('profile manifest hashes exact candidate Git blobs, not CRLF checkout bytes
     assert.ok(!bytes.includes(13),`${entry.path}: LF required`)
     assert.equal(crypto.createHash('sha256').update(bytes).digest('hex'),entry.sha256,entry.path)
     const gitId=execFileSync('git',['hash-object','--path',entry.path,'--stdin'],{cwd:root,input:bytes}).toString().trim()
-    const rawId=crypto.createHash('sha1').update(Buffer.from(`blob ${bytes.length}\0`)).update(bytes).digest('hex')
+    // Git blob IDs use the repository object format: SHA-1 in the
+    // public repo, SHA-256 in SHA-256-format checkouts. Derive the
+    // algorithm from the ID git itself returned so this passes in both.
+    const algo=gitId.length===64?'sha256':'sha1'
+    const rawId=crypto.createHash(algo).update(Buffer.from(`blob ${bytes.length}\0`)).update(bytes).digest('hex')
     assert.equal(gitId,rawId,`${entry.path}: Git clean filters change published bytes`)
   }
 })

@@ -1,0 +1,35 @@
+# STATIC config for Linux and WSL source builds.
+#
+# The keystore mode is "file": the CA key is stored in a file
+# under your app-data directory
+# ($HOME/.local/share/static_proxy/certs/), because Linux and
+# WSL hosts often have no usable desktop keychain service and
+# keychain mode fails startup there. On Windows and macOS
+# desktops, static.example.toml (keychain mode) is the sample
+# to use instead.
+#
+# Start it with a profile you choose, for example:
+#   static_proxy --config config/static.linux.toml --profile firefox-windows
+
+[listener]
+bind_address = "127.0.0.1"
+bind_port = 4040
+proxy_protocol = "tls"
+
+[tls]
+keystore = { mode = "file" }
+
+[pipeline]
+profiles_path = "../profiles"
+default_profile = "firefox-windows"
+js_debug = false
+alt_svc_strategy = "normalize"
+body_limits = { max_request_body_bytes = 16777216, max_response_body_bytes = 33554432, max_decompressed_html_bytes = 16777216 }
+
+[http3]
+enabled = false
+bind_address = "127.0.0.1"
+bind_port = 4041
+
+[telemetry]
+mode = "off"

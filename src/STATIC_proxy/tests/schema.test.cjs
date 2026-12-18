@@ -12,10 +12,10 @@ test('shared schema rejects typos, contradictory aliases and invalid nested nume
 })
 test('canonical flags control observations and hostname exception mode is rejected',async()=>{
  const a=await api(),p=profile();p.enable_font_spoof=false;delete p.enable_font_metric_spoof
- for(const key of ['enable_permissions_spoof','enable_notifications_spoof','enable_battery_spoof','enable_media_capabilities_spoof','enable_privacy_blackhole'])p[key]=false
+ for(const key of ['enable_performance_spoof','enable_navigator_spoof','enable_screen_spoof','enable_audio_spoof','enable_webgl_spoof','enable_permissions_spoof','enable_notifications_spoof','enable_battery_spoof','enable_media_capabilities_spoof','enable_privacy_blackhole'])p[key]=false
  a.loadConfig({fingerprint:p});a.initPolicy();const policy=a.getPolicy()
- for(const key of ['fontMetricsEnabled','permissionsEnabled','notificationsEnabled','batteryEnabled','mediaCapabilitiesEnabled','privacyBlackholeEnabled'])assert.equal(policy[key],false,key)
- assert.equal(policy.stabilityMode,undefined);assert.equal(policy.audioEnabled,true);assert.equal(policy.eventTimingEnabled,true)
+ for(const key of ['navigatorEnabled','screenEnabled','fontMetricsEnabled','permissionsEnabled','notificationsEnabled','batteryEnabled','mediaCapabilitiesEnabled','privacyBlackholeEnabled','audioEnabled','eventTimingEnabled'])assert.equal(policy[key],false,key)
+ assert.equal(policy.stabilityMode,undefined);assert.equal(policy.canvasEnabled,true);assert.equal(policy.webglEnabled,false)
  const b=await api(),q=profile();q.compatibility_mode='legacy-host-exceptions'
  assert.throws(()=>b.loadConfig({fingerprint:q}),/STATIC/)
 })

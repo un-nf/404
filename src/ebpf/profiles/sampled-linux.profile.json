@@ -1,0 +1,1 @@
+{"name":"linux-desktop-sampled","network":{"hop_limit_v6":64,"ttl_v4":64},"policies":{"df_ipid":"keep","ts":"keep"},"profile_id":102,"revision":1,"sample":{"population":"linux-desktop-syn","seed":7},"stack":{"default_ttl":64,"ecn":0,"sack":1,"timestamps":1,"window_scaling":1},"tcp":{}}

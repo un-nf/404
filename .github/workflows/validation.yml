@@ -1,0 +1,87 @@
+name: v3 source validation
+
+on:
+  pull_request:
+    paths:
+      - "src/STATIC_proxy/**"
+      - "src/ebpf/**"
+      - "distro/**"
+      - "docker/**"
+      - "scripts/**"
+      - ".github/workflows/validation.yml"
+      - ".github/workflows/distro-release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static-contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: src/STATIC_proxy/build/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install STATIC test dependencies
+        run: npm ci --prefix src/STATIC_proxy/build
+      - name: STATIC JavaScript contracts
+        run: |
+          npm test --prefix src/STATIC_proxy/build
+          npm run build --prefix src/STATIC_proxy/build
+          node src/STATIC_proxy/build/build.js --verify
+      - name: STATIC Rust contracts
+        run: cargo test --locked --manifest-path src/STATIC_proxy/Cargo.toml --lib
+      - name: Verify profile publication
+        shell: pwsh
+        run: |
+          ./scripts/update-static-profile-manifest.ps1
+          git diff --exit-code -- src/STATIC_proxy/profiles
+
+  rose-source:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rose userspace/build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 make gcc pkg-config iproute2 libbpf-dev libelf-dev zlib1g-dev \
+            python3 perl
+      - name: Resolve supported BPF compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          for candidate in clang-18 clang-19; do
+            if command -v "$candidate" >/dev/null 2>&1; then
+              echo "ROSE_CLANG=$candidate" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "No supported clang-18 or clang-19 executable found" >&2
+          exit 1
+      - name: Build host Rose source and tools
+        run: make -C src/ebpf CLANG="$ROSE_CLANG" clean all
+      - name: Verify host ABI
+        run: |
+          src/ebpf/tools/abi_check
+      - name: Verify shell, Python, and Compose source
+        run: |
+          find scripts distro docker -type f -name '*.sh' -print0 |
+            xargs -0 -n1 bash -n
+          python3 -m py_compile scripts/generate-sbom.py
+          docker compose -f docker/examples/compose.proton.yml config -q
+          docker compose -f docker/examples/compose.wireguard.yml config -q
+          docker compose -f docker/examples/compose.mullvad.yml config -q
+      - name: Verify migration script parses
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            "$PWD/scripts/migrate-v2.7.1.ps1", [ref]$tokens, [ref]$errors
+          ) | Out-Null
+          if ($errors) { $errors | Format-List -Force; exit 1 }

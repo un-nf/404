@@ -24,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -64,11 +64,14 @@ pub struct ProfileStore {
 
 struct ProfileStoreInner {
     storage_overrides: crate::profile_overrides::StorageOverrides,
+    timezone: Option<String>,
     path: PathBuf,
     profiles: RwLock<HashMap<String, Arc<ProfileRecord>>>,
     default_profile: Option<String>,
     selected_profile: RwLock<Option<String>>,
-    startup_seed: u64,
+    rendering: RwLock<HashMap<(String, String), String>>,
+    transport_id: RwLock<uuid::Uuid>,
+    mismatch_reported: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Clone)]
@@ -91,14 +94,28 @@ impl ProfileStore {
     }
 
     pub fn load_with_overrides(path: PathBuf, default_profile: Option<String>, storage_overrides: crate::profile_overrides::StorageOverrides) -> Result<Self> {
+        Self::load_configured(path, default_profile, storage_overrides, None)
+    }
+
+    pub fn load_configured(path: PathBuf, default_profile: Option<String>,
+        storage_overrides: crate::profile_overrides::StorageOverrides, timezone: Option<String>) -> Result<Self> {
+        let timezone = timezone.filter(|zone| zone != "native");
+        if let Some(zone) = &timezone {
+            anyhow::ensure!(include_str!("../../../schema/iana-zones.txt").lines()
+                .any(|name| !name.starts_with('#') && name == zone),
+                "invalid IANA timezone. Use e.g. America/Denver or native");
+        }
         let store = Self {
             inner: Arc::new(ProfileStoreInner {
                 storage_overrides,
+                timezone,
                 path,
                 profiles: RwLock::new(HashMap::new()),
                 default_profile: normalize_profile_name(default_profile),
                 selected_profile: RwLock::new(None),
-                startup_seed: generate_startup_seed(),
+                rendering: RwLock::new(HashMap::new()),
+                transport_id: RwLock::new(uuid::Uuid::new_v4()),
+                mismatch_reported: Default::default(),
             }),
         };
         store.reload()?;
@@ -166,71 +183,39 @@ impl ProfileStore {
     }
 
     fn reload(&self) -> Result<()> {
-        if self.inner.path.is_dir() {
-            let mut discovered: HashMap<String, Arc<ProfileRecord>> = HashMap::new();
-            for path in collect_profile_json_files(&self.inner.path)? {
-                let value = load_profile_config(&path)?;
-                validate_seeded_overlays(&value, &self.inner.storage_overrides)?;
-                let key = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("profile")
-                    .to_string();
-                let mut materialized = materialize_profile_config(&value, &key, self.inner.startup_seed);
-                self.inner.storage_overrides.apply(&mut materialized)?;
-                crate::runtime_schema::resolve_audio_pool(&mut materialized, deterministic_choice_fraction(self.inner.startup_seed, &key, "audio hardware"))?;
-                if materialized["fingerprint"].get("canvas_hash").is_some() {
-                    materialized["fingerprint"] = crate::runtime_schema::apply_defaults(&materialized["fingerprint"])?;
+        let paths = if self.inner.path.is_dir() {
+            collect_profile_json_files(&self.inner.path)?
+        } else { vec![self.inner.path.clone()] };
+        let seed = OsRng.next_u64();
+        let mut discovered = HashMap::new();
+        for path in paths {
+            let value = load_profile_config(&path)?;
+            let key = path.file_stem().and_then(|s| s.to_str()).context("invalid profile filename")?.to_owned();
+            anyhow::ensure!(!discovered.contains_key(&key), "duplicate profile key {key}");
+            validate_seeded_overlays(&value, &self.inner.storage_overrides)?;
+            let mut config = materialize_profile_config(&value, &key, seed);
+            self.inner.storage_overrides.apply(&mut config)?;
+            crate::runtime_schema::resolve_audio_pool(&mut config, deterministic_choice_fraction(seed, &key, "audio hardware"))?;
+            if is_runtime_fingerprint(&config["fingerprint"]) {
+                let mut fp = crate::runtime_schema::apply_defaults(&config["fingerprint"])?;
+                if let Some(zone) = &self.inner.timezone {
+                    fp["timezone"] = zone.clone().into();
+                    fp["enable_timezone_spoof"] = true.into();
+                } else {
+                    fp["enable_timezone_spoof"] = false.into();
                 }
-                let display = profile_display_name(&materialized, &key);
-                let identity = profile_identity(&materialized, &key);
-                let rules = HeaderProfileRules::from_value(&materialized);
-                log_profile_coherence_warnings(&key, &display, &materialized);
-                discovered.insert(
-                    key,
-                    Arc::new(ProfileRecord {
-                        display_name: display,
-                        identity,
-                        config: materialized,
-                        rules,
-                    }),
-                );
+                config["fingerprint"] = fp;
             }
-            *self.inner.profiles.write() = discovered;
-            return Ok(());
+            log_profile_coherence_warnings(&key, &profile_display_name(&config, &key), &config);
+            let record = ProfileRecord {
+                display_name: profile_display_name(&config, &key),
+                identity: profile_identity(&config, &key),
+                rules: HeaderProfileRules::from_value(&config),
+                config,
+            };
+            discovered.insert(key, Arc::new(record));
         }
-
-        let value = load_profile_config(&self.inner.path)?;
-
-        let key = self
-            .inner
-            .path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("profile")
-            .to_string();
-        validate_seeded_overlays(&value, &self.inner.storage_overrides)?;
-        let mut materialized = materialize_profile_config(&value, &key, self.inner.startup_seed);
-        self.inner.storage_overrides.apply(&mut materialized)?;
-        crate::runtime_schema::resolve_audio_pool(&mut materialized, deterministic_choice_fraction(self.inner.startup_seed, &key, "audio hardware"))?;
-        if materialized["fingerprint"].get("canvas_hash").is_some() {
-            materialized["fingerprint"] = crate::runtime_schema::apply_defaults(&materialized["fingerprint"])?;
-        }
-        let display = profile_display_name(&materialized, &key);
-        let identity = profile_identity(&materialized, &key);
-        let mut parsed = HashMap::new();
-        let rules = HeaderProfileRules::from_value(&materialized);
-        log_profile_coherence_warnings(&key, &display, &materialized);
-        parsed.insert(
-            key,
-            Arc::new(ProfileRecord {
-                display_name: display,
-                identity,
-                config: materialized,
-                rules,
-            }),
-        );
-        *self.inner.profiles.write() = parsed;
+        *self.inner.profiles.write() = discovered;
         Ok(())
     }
 
@@ -279,9 +264,35 @@ impl ProfileStore {
         if matches.len()==1 {matches.into_iter().next()} else {None}
     }
 
-    fn startup_seed(&self) -> u64 {
-        self.inner.startup_seed
+    fn rendering_input(&self, profile: &str, origin: String) -> Result<String> {
+        let key = (profile.to_owned(), origin);
+        let mut inputs = self.inner.rendering.write();
+        if let Some(value) = inputs.get(&key) {
+            return Ok(value.clone());
+        }
+        // Never evict and silently change identity within a session.
+        anyhow::ensure!(inputs.len() < 65536, "STATIC origin limit reached, rotate or restart");
+        let mut bytes = [0u8; 24];
+        OsRng.try_fill_bytes(&mut bytes).context("origin randomness unavailable")?;
+        let value: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        inputs.insert(key, value.clone());
+        Ok(value)
     }
+
+    pub fn rotate_session(&self) -> Result<()> {
+        // Publish the materialized catalog, transport pool generation and origin
+        // inputs together. A flow already in flight keeps its previous snapshot.
+        let mut transport = self.inner.transport_id.write();
+        self.reload()?;
+        self.inner.rendering.write().clear();
+        self.inner.mismatch_reported.store(false, std::sync::atomic::Ordering::Relaxed);
+        *transport = uuid::Uuid::new_v4();
+        Ok(())
+    }
+}
+
+fn is_runtime_fingerprint(fp: &Value) -> bool {
+    fp.get("canvas_noise").is_some() || fp.get("canvas_hash").is_some()
 }
 
 fn normalize_profile_name(value: Option<String>) -> Option<String> {
@@ -644,6 +655,11 @@ fn apply_profile_rules(flow: &mut Flow, rules: &HeaderProfileRules) -> Result<()
     strip_proxy_sensitive_cache_validators(flow);
     normalize_html_navigation_accept_encoding(flow)?;
 
+    // Keep the application's original media ranges, weights and parameters.
+    // A profile's dynamic Accept rules only describe browser defaults.
+    let preserve_accept = flow.request.is_data_request()
+        || flow.request.has_application_accept()
+        || flow.request.headers.get_all(ACCEPT).iter().nth(1).is_some();
     let headers = &mut flow.request.headers;
     let request_path = flow.request.uri.path().to_string();
 
@@ -666,6 +682,9 @@ fn apply_profile_rules(flow: &mut Flow, rules: &HeaderProfileRules) -> Result<()
     }
 
     for dynamic in &rules.replace_dynamic {
+        if dynamic.name == ACCEPT && preserve_accept {
+            continue;
+        }
         if let Some(existing) = headers.get(&dynamic.name) {
             if let Ok(current) = existing.to_str() {
                 if let Some(next) = compute_dynamic_replacement(&request_path, current, dynamic) {
@@ -694,7 +713,7 @@ fn apply_profile_rules(flow: &mut Flow, rules: &HeaderProfileRules) -> Result<()
 }
 
 fn strip_proxy_sensitive_cache_validators(flow: &mut Flow) {
-    if !is_html_navigation_request(flow) && !is_bootstrap_asset_request(flow) {
+    if !is_html_navigation_request(flow) && !flow.request.is_bootstrap_asset() {
         return;
     }
 
@@ -774,52 +793,7 @@ fn is_html_navigation_request(flow: &Flow) -> bool {
         return false;
     }
 
-    let fetch_mode = flow
-        .request
-        .headers
-        .get("sec-fetch-mode")
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.eq_ignore_ascii_case("navigate"));
-
-    let fetch_dest = flow
-        .request
-        .headers
-        .get("sec-fetch-dest")
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.eq_ignore_ascii_case("document") || value.eq_ignore_ascii_case("iframe"));
-
-    match (fetch_mode, fetch_dest) {
-        (Some(true), Some(true)) => true,
-        (Some(true), None) => true,
-        (None, Some(true)) => true,
-        (None, None) => true,
-        _ => false,
-    }
-}
-
-fn is_bootstrap_asset_request(flow: &Flow) -> bool {
-    if flow.request.method != http::Method::GET && flow.request.method != http::Method::HEAD {
-        return false;
-    }
-
-    if flow
-        .request
-        .headers
-        .get("sec-fetch-dest")
-        .and_then(|value| value.to_str().ok())
-        .map(|value| {
-            value.eq_ignore_ascii_case("script")
-                || value.eq_ignore_ascii_case("worker")
-                || value.eq_ignore_ascii_case("sharedworker")
-                || value.eq_ignore_ascii_case("serviceworker")
-        })
-        .unwrap_or(false)
-    {
-        return true;
-    }
-
-    let path = flow.request.uri.path().to_ascii_lowercase();
-    path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".map")
+    flow.request.may_be_document()
 }
 
 fn header_value(name: &HeaderName, value: &str) -> Result<HeaderValue> {
@@ -906,15 +880,16 @@ fn accept_pattern_match(variants: &HashMap<String, String>, accept_lower: &str) 
         }
     }
 
-    for (pattern, value) in variants {
-        if pattern == "default" || pattern == "*/*" {
-            continue;
+    // Match in the caller's media-range order. HashMap iteration order is
+    // randomized and can otherwise select a different fallback after restart.
+    trimmed.split(',').find_map(|item| {
+        let mime = item.split(';').next()?.trim();
+        let slash = mime.find('/')?;
+        if mime == "*/*" {
+            return None;
         }
-        if accept_lower.contains(pattern) {
-            return Some(value.clone());
-        }
-    }
-    None
+        variants.get(mime).or_else(|| variants.get(&mime[..=slash])).cloned()
+    })
 }
 
 fn ends_with_any(path: &str, suffixes: &[&str]) -> bool {
@@ -939,7 +914,7 @@ fn validate_seeded_overlays(base: &Value, storage: &crate::profile_overrides::St
             apply_overlay_entry(&mut candidate, entry);
             storage.apply(&mut candidate)?;
             crate::runtime_schema::resolve_audio_pool(&mut candidate, 0.5)?;
-            if candidate["fingerprint"].get("canvas_hash").is_some() {
+            if is_runtime_fingerprint(&candidate["fingerprint"]) {
                 crate::runtime_schema::apply_defaults(&candidate["fingerprint"])
                     .with_context(|| format!("STATIC invalid overlay candidate in {category}"))?;
             }
@@ -1083,19 +1058,21 @@ fn deep_merge_value(target: &mut Value, patch: &Value) {
     }
 }
 
-fn generate_startup_seed() -> u64 {
-    let mut random_seed = [0u8; 8];
-    OsRng.fill_bytes(&mut random_seed);
-    let os_seed = u64::from_le_bytes(random_seed);
-
-    if os_seed != 0 {
-        return os_seed;
-    }
-
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| (duration.as_nanos() as u64) ^ (std::process::id() as u64))
-        .unwrap_or_else(|_| std::process::id() as u64)
+// Use the browser origin, never a path, Referer, or page-supplied Origin header.
+fn rendering_origin(flow: &Flow) -> Result<String> {
+    let uri = &flow.request.uri;
+    let scheme = uri.scheme_str().unwrap_or("https");
+    let authority = uri.authority().map(|v| v.as_str())
+        .or_else(|| flow.request.headers.get(http::header::HOST)?.to_str().ok())
+        .or(flow.metadata.connect_target.as_deref())
+        .or(flow.metadata.tls_sni.as_deref());
+    let Some(authority) = authority else {
+        // Header-only unit fixtures have no browser origin. Never share a default.
+        return Ok(format!("opaque:{}", flow.id));
+    };
+    let parsed = authority.parse::<http::uri::Authority>()?;
+    let port = parsed.port_u16().unwrap_or(if scheme == "http" { 80 } else { 443 });
+    Ok(format!("{scheme}://{}:{port}", parsed.host().to_ascii_lowercase()))
 }
 
 #[cfg(test)]
@@ -1122,6 +1099,26 @@ mod tests {
             assert_ne!(selected["selected_overlays"]["hardware_profiles"],"desktop_16c_8gb");
             assert!(deterministic_choice_fraction(seed,"chrome","hardware_profiles")<1.0);
         }
+    }
+
+    #[test]
+    fn origin_inputs_are_stable_scoped_and_rotatable() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("profiles");
+        let store = ProfileStore::load(root, Some("chrome-windows".into())).unwrap();
+        let input = |uri: &str| {
+            let mut flow = build_flow("/");
+            flow.request.uri = uri.parse().unwrap();
+            store.rendering_input("chrome", rendering_origin(&flow).unwrap()).unwrap()
+        };
+        let first = input("https://EXAMPLE.com/test");
+        assert_eq!(first, input("https://example.com:443/other"));
+        for uri in ["https://other.test/", "http://example.com/", "https://example.com:8443/"] {
+            assert_ne!(first, input(uri));
+        }
+        let previous = *store.inner.transport_id.read();
+        store.rotate_session().unwrap();
+        assert_ne!(previous, *store.inner.transport_id.read());
+        assert_ne!(first, input("https://example.com/"));
     }
 
     fn build_flow(path: &str) -> Flow {
@@ -1426,6 +1423,57 @@ mod tests {
     }
 
     #[test]
+    fn preserve_application_negotiation_in_all_shipped_profiles() {
+        for source in [
+            include_str!("../../../profiles/chrome-windows.json"),
+            include_str!("../../../profiles/edge-windows.json"),
+            include_str!("../../../profiles/firefox-windows.json"),
+        ] {
+            let rules = HeaderProfileRules::from_value(&serde_json::from_str(source).unwrap());
+            for (dest, accept) in [
+                (Some("empty"), "text/vnd.reddit.partial+html,text/html;q=0.9"),
+                (Some("empty"), "application/json;version=2,text/plain;q=0.4"),
+                (Some("empty"), "text/html, */*;q=0.1"),
+                (None, "text/vnd.example.hybrid+html;v=3,text/html;q=0.2"),
+            ] {
+                let mut flow = build_flow("https://example.test/partial");
+                let headers = &mut flow.request.headers;
+                if let Some(dest) = dest {
+                    headers.insert("sec-fetch-dest", HeaderValue::from_static(dest));
+                    headers.insert("sec-fetch-mode", HeaderValue::from_static("cors"));
+                }
+                headers.insert(ACCEPT, HeaderValue::from_static(accept));
+                headers.insert(IF_NONE_MATCH, HeaderValue::from_static("v1"));
+                headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip, zstd"));
+                headers.insert("origin", HeaderValue::from_static("https://client.test"));
+                apply_profile_rules(&mut flow, &rules).unwrap();
+                let h = &flow.request.headers;
+                assert_eq!(h[ACCEPT], accept);
+                assert_eq!(h[IF_NONE_MATCH], "v1");
+                assert_eq!(h[ACCEPT_ENCODING], "gzip, zstd");
+                assert_eq!(h["origin"], "https://client.test");
+            }
+        }
+    }
+
+    #[test]
+    fn accept_match_follows_media_order_and_ignores_parameters() {
+        let variants = HashMap::from([
+            ("text/html".into(), "document".into()),
+            ("image/".into(), "image".into()),
+            ("image/png".into(), "png".into()),
+        ]);
+        for (input, expected) in [
+            ("text/html,image/avif", "document"),
+            ("image/png,text/html", "png"),
+            ("image/webp,text/html", "image"),
+            ("text/plain;note=text/html,image/webp", "image"),
+        ] {
+            assert_eq!(accept_pattern_match(&variants, input).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
     fn replace_dynamic_updates_accept_header() {
         let config = serde_json::json!({
             "replaceDynamic": [
@@ -1723,7 +1771,7 @@ mod tests {
         });
 
         let materialized = materialize_profile_config(&config, "example", 12);
-        let runtime = build_js_runtime_config(&materialized, 12);
+        let runtime = build_js_runtime_config(&materialized);
 
         assert!(materialized.get("seeded_overlays").is_none());
         assert_eq!(
@@ -1778,6 +1826,22 @@ mod tests {
     }
 }
 
+// This is a setup hint. The incoming header is untrusted and must never
+// select the profile or change how a request is forwarded.
+fn document_family_mismatch(headers: &http::HeaderMap, configured: &str) -> bool {
+    if headers.get("sec-fetch-dest").and_then(|v| v.to_str().ok()) != Some("document") {
+        return false;
+    }
+    let Some(ua) = headers.get(USER_AGENT).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    match (ua.contains("Firefox/"), ua.contains("Chrome/") || ua.contains("Chromium/")) {
+        (true, false) => configured == "chromium-like",
+        (false, true) => configured == "firefox-like",
+        _ => false,
+    }
+}
+
 impl HeaderProfileStage {
     pub fn new(path: PathBuf, default_profile: String) -> Result<Self> {
         Ok(Self {
@@ -1794,22 +1858,33 @@ impl HeaderProfileStage {
 impl FlowStage for HeaderProfileStage {
     /// Annotates the flow with the selected fingerprint profile metadata.
     async fn on_request(&self, flow: &mut Flow) -> Result<()> {
+        let session = self.store.inner.transport_id.read();
         if let Some((key, record)) = self.store.select_record_for_flow(flow) {
             let profile = record.as_ref();
             flow.metadata.profile_name = Some(profile.display_name.clone());
-            flow.metadata.browser_profile = Some(key);
+            flow.metadata.browser_profile = Some(key.clone());
             flow.metadata.fingerprint_config = profile.config.clone();
-            flow.metadata.js_runtime_config = build_js_runtime_config(&profile.config, self.store.startup_seed());
+            flow.metadata.js_runtime_config = build_js_runtime_config(&profile.config);
+            flow.metadata.transport_id = *session;
             if let Some(fingerprint) = flow.metadata.js_runtime_config.get("fingerprint") {
-                // Profiles containing canvas_hash opt into the full JS contract;
+                // Rendering profiles opt into the full JS contract;
                 // header-only library/test profiles remain transport-only.
-                if fingerprint.get("canvas_hash").is_some() {
-                    let normalized = crate::runtime_schema::apply_defaults(fingerprint)?;
+                if is_runtime_fingerprint(fingerprint) {
+                    let mut normalized = crate::runtime_schema::apply_defaults(fingerprint)?;
+                    normalized["rendering_input"] = self.store.rendering_input(&key, rendering_origin(flow)?)?.into();
+                    for legacy in ["canvas_hash", "audio_hash", "webgl_hash"] {
+                        if let Some(obj) = normalized.as_object_mut() { obj.remove(legacy); }
+                    }
                     flow.metadata.js_runtime_config["fingerprint"] = normalized;
                 }
             }
 
             if profile.config.get("fingerprint").and_then(|fp| fp.get("enable_headers_spoof")).and_then(Value::as_bool).unwrap_or(true) {
+                if document_family_mismatch(&flow.request.headers, &profile.identity.family)
+                    && !self.store.inner.mismatch_reported.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    tracing::warn!("Browser request and STATIC profile appear to use different browser families. Check --profile before continuing. STATIC cannot change the browser engine.");
+                }
                 apply_profile_rules(flow, &profile.rules)?;
                 if let Some(fp) = flow.metadata.js_runtime_config.get("fingerprint").cloned() {
                     normalize_identity_headers(flow, &fp)?;
@@ -1871,6 +1946,24 @@ mod identity_policy_tests {
     use super::*;
     use crate::proxy::flow::RequestParts;
     #[test]
+    fn family_warning_only_for_clear_document_mismatches() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(USER_AGENT, HeaderValue::from_static("Mozilla/5.0 Chrome/159.0"));
+        assert!(!document_family_mismatch(&headers, "firefox-like"));
+        headers.insert("sec-fetch-dest", HeaderValue::from_static("document"));
+        assert!(document_family_mismatch(&headers, "firefox-like"));
+        assert!(!document_family_mismatch(&headers, "chromium-like"));
+        headers.insert(USER_AGENT, HeaderValue::from_static("Mozilla/5.0 Firefox/162.0"));
+        assert!(document_family_mismatch(&headers, "chromium-like"));
+        assert!(!document_family_mismatch(&headers, "firefox-like"));
+        for ua in ["other", "Firefox/162.0 Chrome/159.0"] {
+            headers.insert(USER_AGENT, HeaderValue::from_static(ua));
+            assert!(!document_family_mismatch(&headers, "firefox-like"));
+            assert!(!document_family_mismatch(&headers, "chromium-like"));
+        }
+    }
+
+    #[test]
     fn cached_and_unknown_client_hints_cannot_restore_host_identity() {
         let profile: Value=serde_json::from_str(include_str!("../../../profiles/chrome-windows.json")).unwrap();
         let mut flow=Flow::new(RequestParts::default());
@@ -1889,7 +1982,7 @@ mod identity_policy_tests {
     }
 }
 
-fn build_js_runtime_config(config: &Value, _startup_seed: u64) -> Value {
+fn build_js_runtime_config(config: &Value) -> Value {
     let Some(fingerprint) = config.get("fingerprint") else {
         return config.clone();
     };

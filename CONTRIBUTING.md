@@ -28,7 +28,7 @@ This software intentionally terminates TLS and manipulates traffic at multiple l
 Every line of contributed code increases the audit surface. Unknown authorship means unknown intent. To maintain a defensible security posture, we require code provenance and GPG-signed commits from vetted team members.
 
 ### Product Integrity
-Now at v2.6, the project has a stable core architecture. Contributions must align with the roadmap and architectural principles. Random PRs often diverge, creating technical debt and making it harder to harden the system for distribution.
+Now at v3, the project has a stable core architecture: STATIC at the browser layer, Rose at the packet layer. Contributions must align with the roadmap and architectural principles. Random PRs often diverge, creating technical debt and making it harder to harden the system for distribution.
 
 ### Licensing & Copyright
 To maintain legal agility (for potential relicensing, commercial offerings, or partnerships), we must have a clean copyright chain. This requires a Contributor License Agreement (CLA) from anyone who contributes code, which is impractical to manage for drive-by PRs.

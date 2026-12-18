@@ -17,7 +17,7 @@ permissions:
 jobs:
   build-distro:
     name: build-wsl-distro
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       CARGO_TERM_COLOR: always
       TARGET: x86_64-unknown-linux-musl
@@ -27,12 +27,14 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Resolve release version
+        env:
+          RELEASE_VERSION: ${{ github.event.inputs.version || github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
 
-          version="${{ github.event.inputs.version || github.ref_name }}"
-          if [[ -z "$version" ]]; then
+          version="$RELEASE_VERSION"
+          if [[ ! "$version" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
             echo "Unable to determine distro version" >&2
             exit 1
           fi
@@ -42,7 +44,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: src/STATIC_proxy/build/package-lock.json
 
@@ -55,7 +57,8 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y \
-            clang \
+            clang-18 \
+            libclang-18-dev \
             llvm \
             musl-tools \
             pkg-config \
@@ -158,16 +161,46 @@ jobs:
           BORING_BSSL_RUST_CPPLIB_x86_64_unknown_linux_musl: c++
         run: cargo build --release --locked --manifest-path src/STATIC_proxy/Cargo.toml --bin static_proxy --target $TARGET
 
+      - name: Resolve supported Rose BPF compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          resolved=""
+          for candidate in clang-18 clang-19; do
+            if command -v "$candidate" >/dev/null 2>&1; then
+              version=$("$candidate" --version | head -1)
+              major=$(printf '%s' "$version" | sed -n 's/.*clang version \([0-9][0-9]*\).*/\1/p')
+              if [[ "$major" == "18" || "$major" == "19" ]]; then
+                resolved=$(command -v "$candidate")
+                echo "ROSE_CLANG=$resolved" >> "$GITHUB_ENV"
+                echo "Rose BPF compiler: $resolved ($version)"
+                break
+              fi
+            fi
+          done
+          if [[ -z "$resolved" ]]; then
+            echo "No supported Rose BPF compiler found (required clang major 18 or 19)" >&2
+            exit 1
+          fi
+
       - name: Build eBPF artifact
-        run: make -C src/ebpf clean all
+        run: make -C src/ebpf CLANG="$ROSE_CLANG" clean all
+
+      - name: Validate Rose v3 source and release contracts
+        env:
+          SOURCE_DATE_EPOCH: "0"
+        run: CLANG="$ROSE_CLANG" ./scripts/validate-rose-v3.sh source
 
       - name: Package distro tarball
         shell: bash
+        # Both amd64 and arm64 base digests are recorded in build.sh and
+        # independently checked against Dockerfile.build.
         run: |
           set -euo pipefail
           ./distro/build.sh \
             --static-binary "$PWD/src/STATIC_proxy/target/$TARGET/release/static_proxy" \
-            --ttl-object "$PWD/src/ebpf/ttl_editor.o" \
+            --static-profiles "$PWD/src/STATIC_proxy/profiles" \
+            --static-config "$PWD/src/STATIC_proxy/config/static.linux.toml" \
             --version "$DISTRO_VERSION" \
             --output "$PWD/dist/404-distro.tar.gz" \
             --image-tag "404-distro-build:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -184,11 +217,22 @@ jobs:
             exit 1
           fi
 
+          SOURCE_DATE_EPOCH=0 python3 scripts/generate-sbom.py \
+            --cargo-lock src/STATIC_proxy/Cargo.lock \
+            --name "404-distro-${DISTRO_VERSION}" \
+            --output dist/404-distro.sbom.spdx.json \
+            dist/404-distro.tar.gz \
+            src/ebpf/profiles/sampled-linux.profile.json \
+            src/ebpf/profiles/populations.json \
+            src/ebpf/profiles/ATTRIBUTION.md
+
           node .github/scripts/build-distro-release-manifest.mjs \
             --artifact dist/404-distro.tar.gz \
             --output dist/distro/manifest.json \
             --version "$DISTRO_VERSION" \
-            --artifact-path "/distro/${DISTRO_VERSION}/404-distro.tar.gz"
+            --artifact-path "/distro/${DISTRO_VERSION}/404-distro.tar.gz" \
+            --sbom dist/404-distro.sbom.spdx.json \
+            --sbom-path "/distro/${DISTRO_VERSION}/404-distro.sbom.spdx.json"
 
           node <<'EOF'
           const { createPrivateKey, sign } = require('node:crypto');
@@ -221,17 +265,30 @@ jobs:
           cp dist/404-distro.tar.gz "$bundle_dir/"
           cp dist/404-distro-manifest.json "$bundle_dir/"
           cp dist/404-distro-manifest.json.sig "$bundle_dir/"
+          mkdir -p "$bundle_dir/upgrade"
+          cp scripts/migrate-v2.7.1.ps1 "$bundle_dir/upgrade/"
+          cp docs/migration-v2.7.1.md "$bundle_dir/upgrade/"
+          cat > "$bundle_dir/upgrade/FIRST-RUN.txt" <<'EOF'
+          Before importing a v3 WSL distro on a machine with v2.7.1:
+
+          powershell -ExecutionPolicy Bypass -File .\upgrade\migrate-v2.7.1.ps1 `
+            -DistroTarball .\404-distro.tar.gz
+
+          The command stages a separate 404-Rose registration and retains
+          the original. Follow the migration guide to verify first start.
+          Review the migration journal under %LOCALAPPDATA%\404\migration-v2.7.1.
+          EOF
 
           cp -R src/STATIC_proxy/profiles/. "$bundle_dir/AppData/Roaming/404/static/profiles/"
 
           cat > "$bundle_dir/AppData/Roaming/404/static/static.runtime.toml" <<'EOF'
           [listener]
-          bind_address = "0.0.0.0"
+          bind_address = "127.0.0.1"
           bind_port = 4040
           proxy_protocol = "tls"
 
           [control]
-          bind_address = "0.0.0.0"
+          bind_address = "127.0.0.1"
           token_path = "../../../Local/404/wsl/control-token"
 
           [tls]
@@ -245,14 +302,14 @@ jobs:
 
           [http3]
           enabled = false
-          bind_address = "0.0.0.0"
+          bind_address = "127.0.0.1"
           bind_port = 4041
 
           [telemetry]
-          mode = "stdout"
+          mode = "off"
           EOF
 
-          printf 'firefox-control-token\n' > "$bundle_dir/AppData/Local/404/wsl/control-token"
+          # STATIC generates a per-install token at the configured path on first start.
 
           (
             cd "$bundle_dir"
@@ -270,14 +327,15 @@ jobs:
             dist/404-distro-manifest.json
             dist/404-distro-manifest.json.sig
             dist/404-windows-x64.zip
-            src/ebpf/ttl_editor.o
+            dist/404-distro.sbom.spdx.json
 
       - name: Publish release assets
-        if: startsWith(github.ref, 'refs/tags/')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-')
         uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/404-distro.tar.gz
             dist/404-distro-manifest.json
             dist/404-distro-manifest.json.sig
+            dist/404-distro.sbom.spdx.json
             dist/404-windows-x64.zip

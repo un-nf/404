@@ -14,6 +14,8 @@ export function initPolicy() {
     })();
     runtime.policy = Object.freeze({
         host,
+        navigatorEnabled: fingerprint.enable_navigator_spoof !== false,
+        screenEnabled: fingerprint.enable_screen_spoof !== false,
         timezoneEnabled: fingerprint.enable_timezone_spoof !== false,
         performanceEnabled: fingerprint.enable_performance_spoof !== false,
         fontMetricsEnabled: (fingerprint.enable_font_metric_spoof ?? fingerprint.enable_font_spoof) !== false,

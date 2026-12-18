@@ -31,8 +31,8 @@ These constraints do not guarantee protection against code that runs before the 
 - Rust and JavaScript share [`../../schema/runtime-profile.schema.json`](../../schema/runtime-profile.schema.json), [`../../schema/webgl-parameters.json`](../../schema/webgl-parameters.json), and validation fixtures. Update the schema, profile data, and relevant tests together when changing the profile contract.
 - Storage quota and usage are fixed advertised values supplied by the proxy. Actual allocation, persistence, and physical capacity remain browser/host behavior.
 - User-Agent Client Hints are constructed from requested profile fields after validating the receiver; the runtime does not fetch a native high-entropy result and then edit it. Browser promise resolution and argument-conversion behavior still need to match the native API.
-- Date and `Intl` observations use the profile timezone for covered operations. Legacy local date-string handling is controlled by the profile policy.
-- Canvas readback operates on copies. The default noise mode remains approximately recoverable; redacted readback is a restriction, not a rendering substitute.
+- Covered `Date`, `Intl`, and `Temporal.Now.timeZoneId()` observations use the configured timezone when one is supplied. Legacy local date-string handling is controlled by the profile policy.
+- Canvas readback operates on copies. Covered rendering inputs are scoped by origin, profile, and session. Resistance to recovery remains unverified.
 - Audio, WebGL, media, font, and WebRTC changes affect observations, not the underlying implementation. Missing codecs, devices, fonts, extensions, or hardware are not created by the runtime.
 - Worker rewriting has limits: cached, blob, data, and pre-existing workers, early child code, CSP/Trusted Types restrictions, and worklet processors are not universally covered.
 - WebRTC address rewriting can affect connectivity. Relay preservation and address masking are separate policies; real peer/TURN behavior must be tested for the intended deployment.

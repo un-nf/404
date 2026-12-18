@@ -30,12 +30,12 @@ use http::header::{
     HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_TYPE, ETAG, EXPIRES, LAST_MODIFIED, PRAGMA,
 };
 use http_body::Body as _;
-use rustls::{server::ClientHello, server::ResolvesServerCert, ClientConfig, RootCertStore, ServerConfig};
-use rustls::{pki_types::ServerName, sign::CertifiedKey, ServerConnection};
+use rustls::{server::ClientHello, server::ResolvesServerCert, ServerConfig};
+use rustls::{sign::CertifiedKey, ServerConnection};
 use tokio::io::{split, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, WriteHalf};
 use tokio::time::{timeout, Duration};
 use tokio::net::TcpStream;
-use tokio_rustls::{server as rustls_server, TlsAcceptor, TlsConnector};
+use tokio_rustls::{server as rustls_server, TlsAcceptor};
 
 use crate::{
     assets::ScriptBundle,
@@ -109,9 +109,9 @@ pub async fn handle_connection(
                 HttpRequestKind::Connect => {
 
                     tracing::debug!(%peer, "HTTP CONNECT detected, establishing tunnel");
-                    match handle_connect_tunnel(&mut socket).await {
+                    match timeout(HANDSHAKE_TIMEOUT, handle_connect_tunnel(&mut socket)).await.context("CONNECT header timeout")? {
                         Ok(host) => {
-                            tracing::info!(%peer, target = %host, "CONNECT tunnel established");
+                            tracing::info!(%peer, "CONNECT tunnel established");
                             Some(host)
                         }
                         Err(e) => {
@@ -159,7 +159,7 @@ pub async fn handle_connection(
         }
     };
 
-    tracing::info!(%peer, sni = sni.as_deref().unwrap_or("<none>"), "client handshake complete");
+    tracing::info!(%peer, "client handshake complete");
 
     let negotiated_alpn = client_tls
         .get_ref()
@@ -224,37 +224,31 @@ async fn detect_http_request_kind(socket: &TcpStream) -> Result<HttpRequestKind>
 
 /// Handles HTTP CONNECT tunnel establishment for browser proxy connections.
 async fn handle_connect_tunnel(socket: &mut TcpStream) -> Result<String> {
-    let mut reader = BufReader::new(socket);
-    let mut request_line = String::new();
-
-    reader
-        .read_line(&mut request_line)
-        .await
-        .context("failed to read CONNECT request line")?;
-
-    let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
-
-    if parts.len() < 2 || parts[0] != "CONNECT" {
-        anyhow::bail!("invalid CONNECT request: {}", request_line);
+    let mut reader = BufReader::new((&mut *socket).take(32 * 1024));
+    let mut line = String::new();
+    reader.read_line(&mut line).await?;
+    let parts: Vec<_> = line.split_ascii_whitespace().collect();
+    anyhow::ensure!(parts.len() == 3 && parts[0] == "CONNECT"
+        && matches!(parts[2], "HTTP/1.0" | "HTTP/1.1"), "invalid CONNECT line");
+    let authority = parts[1].parse::<http::uri::Authority>()?;
+    anyhow::ensure!(!authority.host().is_empty() && !authority.as_str().contains('@')
+        && authority.port_u16().is_some_and(|port| port > 0), "invalid CONNECT authority");
+    let target = authority.to_string();
+    for index in 0..=100 {
+        line.clear();
+        anyhow::ensure!(reader.read_line(&mut line).await? != 0 && line.ends_with('\n'),
+            "incomplete or oversized CONNECT headers");
+        if matches!(line.as_str(), "\r\n" | "\n") { break; }
+        anyhow::ensure!(index < 100, "too many CONNECT headers");
     }
-
-    let target = parts[1].to_string();
-
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).await?;
-        if line.trim().is_empty() {
-            break;
-        }
-    }
-
-    let socket = reader.into_inner();
+    anyhow::ensure!(reader.buffer().is_empty(), "unexpected data before CONNECT response");
+    drop(reader);
     socket
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await
         .context("failed to send 200 Connection Established")?;
 
-    tracing::debug!(target = %target, "sent 200 Connection Established");
+    tracing::debug!("sent 200 Connection Established");
     Ok(target)
 }
 
@@ -282,7 +276,7 @@ async fn handle_http1_session(
 ) -> Result<()> {
 
     let parsed = parse_http_request(&mut client_stream, body_limits.max_request_body_bytes).await?;
-    tracing::debug!(%peer, method = %parsed.request.method, uri = %parsed.request.uri, "parsed HTTP/1.1 request");
+    tracing::debug!(%peer, method = %parsed.request.method, "parsed HTTP/1.1 request");
 
     let mut flow = Flow::new(parsed.request);
     flow.metadata.tls_sni = sni.clone();
@@ -303,7 +297,8 @@ async fn handle_http1_session(
 
     stages.process_request(&mut flow).await?;
 
-    let tls_plan = http1_tls_plan(&flow.metadata.fingerprint_config, flow.id)?;
+    let tls_plan = http1_tls_plan(&flow.metadata.fingerprint_config, flow.metadata.transport_id)?;
+    require_tls_policy(tls_plan.as_ref(), stages.tls_compatibility())?;
     if let Some(plan) = &tls_plan {
         flow.metadata.tls_variant_id = Some(plan.variant_id().to_string());
         if !plan_supports_h2_upstream(plan) {
@@ -319,10 +314,11 @@ async fn handle_http1_session(
         flow.metadata.request_protocol = Some("websocket".to_string());
         flow.metadata.buffering_mode = Some("raw-websocket-tunnel".to_string());
         flow.metadata.transport_notes.push("http1-websocket-upgrade".to_string());
-        tracing::debug!(%peer, uri = %flow.request.uri, "forwarding websocket upgrade over raw upstream TLS");
+        tracing::debug!(%peer, "forwarding websocket upgrade over raw upstream TLS");
         return tunnel_websocket_upgrade(
             &mut client_stream,
             parsed.buffered_tail,
+            tls_plan.as_ref(),
             &mut flow,
             peer,
             &telemetry,
@@ -331,16 +327,26 @@ async fn handle_http1_session(
         .await;
     }
 
-    let (host, port) = resolve_upstream_target(&flow);
+    let (host, port) = resolve_upstream_target(&flow)?;
     tracing::debug!(%peer, %host, port, "connecting to upstream (HTTP/1.1)");
-    let origin = fetcher
+    let origin = match fetcher
         .fetch(
             &flow,
             &OriginTarget::new(host, port),
             tls_plan,
             UpstreamMode::Http1Only,
         )
-        .await?;
+        .await
+    {
+        Ok(origin) => origin,
+        Err(err) => {
+            let failure = gateway_failure(&err, flow.request.version, &flow.request.method);
+            tracing::warn!(%peer, cause = stream_failure(&err), status = %failure.status, "origin request failed");
+            send_response_to_client(&mut client_stream, &failure).await?;
+            client_stream.shutdown().await?;
+            return Ok(());
+        }
+    };
     tracing::debug!(%peer, status = %origin.response.status, "received upstream response");
     flow.metadata.upstream_protocol = Some(origin.upstream_protocol);
     flow.response = Some(origin.response);
@@ -375,7 +381,7 @@ async fn handle_plain_http_session(
     telemetry: TelemetrySink,
 ) -> Result<()> {
     let parsed = parse_http_request(&mut client_stream, body_limits.max_request_body_bytes).await?;
-    tracing::debug!(%peer, method = %parsed.request.method, uri = %parsed.request.uri, "parsed plain HTTP request");
+    tracing::debug!(%peer, method = %parsed.request.method, "parsed plain HTTP request");
 
     let mut flow = Flow::new(parsed.request);
     flow.metadata.client_protocol = Some("http/1.1".to_string());
@@ -394,16 +400,26 @@ async fn handle_plain_http_session(
 
     stages.process_request(&mut flow).await?;
 
-    let (host, port) = resolve_upstream_target(&flow);
+    let (host, port) = resolve_upstream_target(&flow)?;
     tracing::debug!(%peer, %host, port, "connecting to upstream (plain HTTP/1.1)");
-    let origin = fetcher
+    let origin = match fetcher
         .fetch(
             &flow,
             &OriginTarget::new(host, port),
             None,
             UpstreamMode::Http1Only,
         )
-        .await?;
+        .await
+    {
+        Ok(origin) => origin,
+        Err(err) => {
+            let failure = gateway_failure(&err, flow.request.version, &flow.request.method);
+            tracing::warn!(%peer, cause = stream_failure(&err), status = %failure.status, "origin request failed");
+            send_response_to_client(&mut client_stream, &failure).await?;
+            client_stream.shutdown().await?;
+            return Ok(());
+        }
+    };
     tracing::debug!(%peer, status = %origin.response.status, "received upstream response");
     flow.metadata.upstream_protocol = Some(origin.upstream_protocol);
     flow.response = Some(origin.response);
@@ -432,70 +448,32 @@ async fn handle_plain_http_session(
 async fn tunnel_websocket_upgrade(
     client_stream: &mut ClientTlsStream,
     client_buffered_tail: Vec<u8>,
+    plan: Option<&TlsClientPlan>,
     flow: &mut Flow,
     peer: SocketAddr,
     telemetry: &TelemetrySink,
     sni: &Option<String>,
 ) -> Result<()> {
-    let (host, port) = resolve_upstream_target(flow);
-    let tcp_stream = TcpStream::connect((host.as_str(), port))
-        .await
-        .with_context(|| format!("failed to connect websocket upstream {host}:{port}"))?;
-    let connector = build_upstream_tls_connector()?;
-    let server_name = ServerName::try_from(host.clone())
-        .with_context(|| format!("invalid upstream TLS server name: {host}"))?;
-    let mut upstream_stream = connector
-        .connect(server_name, tcp_stream)
-        .await
-        .with_context(|| format!("failed to establish upstream TLS for websocket {host}:{port}"))?;
-
-    send_upstream_http1_request(&mut upstream_stream, &flow.request, &host, port).await?;
-
-    let (response_head, upstream_buffered_tail) = read_http_head(&mut upstream_stream, MAX_HTTP_HEAD_BYTES)
-        .await
-        .context("failed to read websocket upgrade response head")?;
-    let response = parse_http_response_head(&response_head)?;
-
-    flow.metadata.upstream_protocol = Some("http/1.1".to_string());
-    flow.response = Some(response);
-
-    client_stream
-        .write_all(&response_head)
-        .await
-        .context("failed to forward websocket response head to client")?;
-    if !upstream_buffered_tail.is_empty() {
-        client_stream
-            .write_all(&upstream_buffered_tail)
-            .await
-            .context("failed to forward buffered websocket response bytes to client")?;
-    }
-    client_stream.flush().await?;
-
-    let status = flow
-        .response
-        .as_ref()
-        .map(|response| response.status)
-        .context("websocket upgrade response missing after parse")?;
-
-    if status == http::StatusCode::SWITCHING_PROTOCOLS {
-        if !client_buffered_tail.is_empty() {
-            upstream_stream
-                .write_all(&client_buffered_tail)
-                .await
-                .context("failed to forward buffered websocket client bytes upstream")?;
-            upstream_stream.flush().await?;
-        }
-
+    let (host, port) = resolve_upstream_target(flow)?;
+    let upstream = super::fetcher::websocket_upgrade(flow, &OriginTarget::new(host, port), plan).await?;
+    let mut head = streaming_response_head(&upstream);
+    if head.status != http::StatusCode::SWITCHING_PROTOCOLS {
+        head = super::fetcher::response_into_parts(upstream, 1024 * 1024).await?;
+        head.headers.remove(http::header::TRANSFER_ENCODING);
+        enforce_content_length(&mut head)?;
+        send_response_to_client(client_stream, &head).await?;
+        flow.response = Some(head);
         emit_flow_telemetry(telemetry, flow, sni, peer);
-        super::pipeline::proxy_data(client_stream, &mut upstream_stream).await?;
         return Ok(());
     }
-
+    let mut stream = upstream.upgrade().await?;
+    send_response_to_client(client_stream, &head).await?;
+    flow.metadata.upstream_protocol = Some("http/1.1".into());
+    flow.response = Some(head);
+    stream.write_all(&client_buffered_tail).await?;
+    stream.flush().await?;
     emit_flow_telemetry(telemetry, flow, sni, peer);
-    tokio::io::copy(&mut upstream_stream, client_stream)
-        .await
-        .context("failed to stream non-upgrade websocket response body to client")?;
-    client_stream.flush().await?;
+    super::pipeline::proxy_data(client_stream, &mut stream).await?;
     Ok(())
 }
 
@@ -559,12 +537,38 @@ async fn handle_http2_session(
             )
             .await
             {
-                tracing::debug!(%peer, "HTTP/2 stream task ended with error: {err:?}");
+                tracing::debug!(%peer, cause = stream_failure(&err), "HTTP/2 stream task ended with error");
             }
         });
     }
 
     Ok(())
+}
+
+// Only for origin failures before any downstream headers have been sent.
+// A failed exchange never authorizes replay of the request.
+fn gateway_failure(err: &anyhow::Error, version: http::Version, method: &http::Method) -> ResponseParts {
+    let mut response = ResponseParts {
+        status: if stream_failure(err) == "timeout" {
+            http::StatusCode::GATEWAY_TIMEOUT
+        } else {
+            http::StatusCode::BAD_GATEWAY
+        },
+        version,
+        ..Default::default()
+    };
+    let message = response.status.canonical_reason().unwrap_or("Gateway error");
+    response.headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    response.headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    response.headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from(message.len() as u64));
+    if version == http::Version::HTTP_11 {
+        response.headers.insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    if method != http::Method::HEAD {
+        response.body.push_bytes(message.as_bytes());
+    }
+    response
 }
 
 fn is_benign_client_h2_shutdown(message: &str) -> bool {
@@ -621,7 +625,7 @@ async fn process_http2_stream(
     target_host: Option<String>,
 ) -> Result<()> {
     if is_h2_websocket_connect_request(&request) || is_h2_websocket_upgrade_request(&request) {
-        return handle_h2_websocket_tunnel(request, respond, telemetry, peer, sni, target_host).await;
+        return handle_h2_websocket_tunnel(request, respond, telemetry, peer, sni, target_host, stages).await;
     }
 
     if is_proxy_runtime_asset_method_path(request.method(), request.uri().path()) {
@@ -656,9 +660,12 @@ async fn process_http2_stream(
 
     stages.process_request(&mut flow).await?;
 
-    let (host, port) = resolve_upstream_target(&flow);
+    let (host, port) = resolve_upstream_target(&flow)?;
     let mut respond = respond;
-    let upstream_attempts = http2_upstream_attempts(&flow.metadata.fingerprint_config, flow.id)?;
+    let upstream_attempts = http2_upstream_attempts(
+        &flow.metadata.fingerprint_config, flow.metadata.transport_id,
+        &flow.request.method, stages.tls_compatibility(),
+    )?;
 
     let mut last_err = None;
     let total_attempts = upstream_attempts.len();
@@ -673,6 +680,9 @@ async fn process_http2_stream(
             flow.metadata.transport_notes.push(note.to_string());
         }
 
+        if attempt.tls_plan.is_none() {
+            tracing::warn!(%host, "explicit TLS compatibility mode: using unprofiled transport");
+        }
         tracing::debug!(%peer, %host, port, attempt = attempt_index + 1, "forwarding HTTP/2 stream upstream");
 
         match fetcher
@@ -699,7 +709,7 @@ async fn process_http2_stream(
                 .as_ref()
                 .map(|response| response_requires_body_buffering(&flow.request, response))
                 .unwrap_or(false);
-            let bootstrap_asset = is_bootstrap_asset_request(&flow.request);
+            let bootstrap_asset = flow.request.is_bootstrap_asset();
             flow.metadata.buffering_mode = Some(if requires_buffering {
                 if bootstrap_asset {
                     "buffered-h2-bootstrap".to_string()
@@ -730,24 +740,8 @@ async fn process_http2_stream(
                 }
                 .await;
 
-                if let Err(err) = prepare_result {
-                    let should_retry = attempt_index + 1 < total_attempts
-                        && is_retryable_upstream_stream_error(&err);
-                    if should_retry {
-                        tracing::warn!(
-                            %peer,
-                            %host,
-                            attempt = attempt_index + 1,
-                            error = %format_args!("{err:#}"),
-                            "buffered upstream HTTP/2 response handling failed before downstream commit, retrying with alternate candidate"
-                        );
-                        flow.response = None;
-                        last_err = Some(err);
-                        continue;
-                    }
-
-                    return Err(err);
-                }
+                // Receiving any part of a response commits this request.
+                prepare_result?;
             } else {
                 stages.process_response_headers(&mut flow).await?;
                 stages.process_response_body(&mut flow).await?;
@@ -817,9 +811,8 @@ async fn process_http2_stream(
             if should_retry {
                 tracing::warn!(
                     %peer,
-                    %host,
                     attempt = attempt_index + 1,
-                    error = %format_args!("{err:#}"),
+                    cause = stream_failure(&err),
                     "upstream connect failed for selected TLS hello variant, retrying with alternate candidate"
                 );
                 last_err = Some(err);
@@ -833,39 +826,42 @@ async fn process_http2_stream(
     }
 
     let err = last_err.context("upstream HTTP/2 forwarding failed without an error")?;
-    respond.send_reset(Reason::INTERNAL_ERROR);
-    tracing::error!(%peer, %host, error = %format_args!("{err:#}"), "failed to forward HTTP/2 stream");
+    let failure = gateway_failure(&err, http::Version::HTTP_2, &flow.request.method);
+    tracing::error!(%peer, cause = stream_failure(&err), status = %failure.status, "origin request failed");
+    send_http2_response(&mut respond, &failure).await
+}
 
-    Err(err)
+fn require_tls_policy(plan: Option<&TlsClientPlan>, compatibility: bool) -> Result<()> {
+    if plan.is_none() {
+        anyhow::ensure!(compatibility, "strict TLS requires a usable profile plan");
+        tracing::warn!("explicit TLS compatibility mode: no profile plan available");
+    }
+    Ok(())
 }
 
 fn http2_upstream_attempts(
     profile: &serde_json::Value,
-    flow_id: uuid::Uuid,
+    session: uuid::Uuid,
+    method: &http::Method,
+    compatibility: bool,
 ) -> Result<Vec<Http2UpstreamAttempt>> {
-    let mut attempts = plan_attempts_from_profile_with_alpn(profile, flow_id, Some("h2"), 3)?
-        .into_iter()
-        .map(|plan| Http2UpstreamAttempt {
-            tls_plan: Some(plan),
-            upstream_mode: UpstreamMode::PreferHttp2,
-            transport_note: None,
-        })
-        .collect::<Vec<_>>();
-
-    if let Some(plan) = http1_tls_plan(profile, flow_id)? {
+    let plan = plan_attempts_from_profile_with_alpn(profile, session, Some("h2"), 1)?
+        .into_iter().next();
+    require_tls_policy(plan.as_ref(), compatibility)?;
+    let fallback = compatibility && plan.is_some()
+        && matches!(*method, http::Method::GET | http::Method::HEAD);
+    let mut attempts = vec![Http2UpstreamAttempt {
+        tls_plan: plan,
+        upstream_mode: UpstreamMode::PreferHttp2,
+        transport_note: None,
+    }];
+    if fallback {
         attempts.push(Http2UpstreamAttempt {
-            tls_plan: Some(plan),
+            tls_plan: None,
             upstream_mode: UpstreamMode::Http1Only,
-            transport_note: Some("upstream-http1-only-variant"),
+            transport_note: Some("explicit-compatibility-http1"),
         });
     }
-
-    attempts.push(Http2UpstreamAttempt {
-        tls_plan: None,
-        upstream_mode: UpstreamMode::PreferHttp2,
-        transport_note: Some("upstream-transparent-h2"),
-    });
-
     Ok(attempts)
 }
 
@@ -884,7 +880,7 @@ fn http1_tls_plan(
         .map(|plan| plan.clone_with_alpn(vec!["http/1.1".to_string()])))
 }
 
-fn streaming_response_head(response: &wreq::Response) -> ResponseParts {
+fn streaming_response_head(response: &super::fetcher::WireResponse) -> ResponseParts {
     ResponseParts {
         status: response.status(),
         version: response.version(),
@@ -894,50 +890,14 @@ fn streaming_response_head(response: &wreq::Response) -> ResponseParts {
 }
 
 fn response_requires_body_buffering(request: &RequestParts, response: &ResponseParts) -> bool {
-    if is_bootstrap_asset_request(request) {
-        return true;
-    }
-
-    response
-        .headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| {
-            let value = value.to_ascii_lowercase();
-            value.contains("text/html") || value.contains("application/xhtml+xml")
-        })
-        .unwrap_or(false)
-}
-
-fn is_bootstrap_asset_request(request: &RequestParts) -> bool {
-    if request.method != http::Method::GET && request.method != http::Method::HEAD {
-        return false;
-    }
-
-    if request
-        .headers
-        .get("sec-fetch-dest")
-        .and_then(|value| value.to_str().ok())
-        .map(|value| {
-            value.eq_ignore_ascii_case("script")
-                || value.eq_ignore_ascii_case("worker")
-                || value.eq_ignore_ascii_case("sharedworker")
-                || value.eq_ignore_ascii_case("serviceworker")
-        })
-        .unwrap_or(false)
-    {
-        return true;
-    }
-
-    let path = request.uri.path().to_ascii_lowercase();
-    path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with("/sw.js")
+    request.is_bootstrap_asset() || response.is_html_document_for(request)
 }
 
 fn normalize_bootstrap_asset_response(
     request: &RequestParts,
     response: &mut ResponseParts,
 ) {
-    if !is_bootstrap_asset_request(request) {
+    if !request.is_bootstrap_asset() {
         return;
     }
 
@@ -953,7 +913,7 @@ fn normalize_bootstrap_asset_response(
 }
 
 async fn buffer_streaming_response_body(
-    response: &mut wreq::Response,
+    response: &mut super::fetcher::WireResponse,
     max_response_body_bytes: usize,
 ) -> Result<BodyBuffer> {
     if let Some(content_length) = response.content_length() {
@@ -974,7 +934,7 @@ async fn buffer_streaming_response_body(
     Ok(body)
 }
 
-fn response_head_has_no_body(request_method: &http::Method, response: &wreq::Response) -> bool {
+fn response_head_has_no_body(request_method: &http::Method, response: &super::fetcher::WireResponse) -> bool {
     request_method == http::Method::HEAD
         || response.status().is_informational()
         || response.status() == http::StatusCode::NO_CONTENT
@@ -985,7 +945,7 @@ fn response_head_has_no_body(request_method: &http::Method, response: &wreq::Res
 async fn send_streaming_http2_response(
     respond: &mut SendResponse<Bytes>,
     response_head: &ResponseParts,
-    upstream_response: &mut wreq::Response,
+    upstream_response: &mut super::fetcher::WireResponse,
     request_method: &http::Method,
     max_response_body_bytes: usize,
 ) -> Result<()> {
@@ -1091,11 +1051,14 @@ where
             .with_context(|| format!("invalid synthesized request target: {host}{target}"))?
     };
 
-    let body_len = headers
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
+    anyhow::ensure!(headers.get_all(http::header::HOST).iter().count() <= 1, "duplicate Host");
+    anyhow::ensure!(headers.get_all(http::header::CONTENT_LENGTH).iter().count() <= 1, "duplicate Content-Length");
+    anyhow::ensure!(!headers.contains_key(http::header::TRANSFER_ENCODING), "chunked request framing is unsupported");
+    let body_len = if let Some(header) = headers.get(http::header::CONTENT_LENGTH) {
+        let text = header.to_str()?;
+        anyhow::ensure!(!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()), "invalid Content-Length");
+        text.parse::<usize>()?
+    } else { 0 };
 
     if body_len > max_request_body_bytes {
         anyhow::bail!(
@@ -1183,6 +1146,7 @@ fn parse_http_request_head(head: &[u8]) -> Result<(http::Method, String, http::V
     Ok((method, target, version, headers))
 }
 
+#[cfg(test)]
 fn parse_http_response_head(head: &[u8]) -> Result<ResponseParts> {
     let head_str = std::str::from_utf8(head).context("response head is not valid UTF-8")?;
     let mut lines = head_str.split("\r\n");
@@ -1257,6 +1221,7 @@ async fn handle_h2_websocket_tunnel(
     peer: SocketAddr,
     sni: Option<String>,
     target_host: Option<String>,
+    stages: StagePipeline,
 ) -> Result<()> {
     let (parts, recv_stream) = request.into_parts();
     let request_method = parts.method.clone();
@@ -1269,32 +1234,12 @@ async fn handle_h2_websocket_tunnel(
         .clone()
         .or_else(|| target_host.as_ref().map(|value| connect_target_host(value)))
         .or_else(|| parts.uri.host().map(|value| value.to_string()))
-        .unwrap_or_else(|| "example.com".to_string());
+        .context("missing upstream authority")?;
     let port = parts
         .uri
         .port_u16()
         .or_else(|| target_host.as_ref().and_then(|value| connect_target_port(value)))
         .unwrap_or(443);
-
-    let tcp_stream = TcpStream::connect((host.as_str(), port))
-        .await
-        .with_context(|| format!("failed to connect extended CONNECT upstream {host}:{port}"))?;
-    let connector = build_upstream_tls_connector()?;
-    let server_name = ServerName::try_from(host.clone())
-        .with_context(|| format!("invalid upstream TLS server name: {host}"))?;
-    let mut upstream_stream = connector
-        .connect(server_name, tcp_stream)
-        .await
-        .with_context(|| format!("failed to establish upstream TLS for extended CONNECT {host}:{port}"))?;
-
-    send_upstream_h2_websocket_handshake(&mut upstream_stream, &parts, &host, port).await?;
-
-    let (response_head, upstream_buffered_tail) = read_http_head(&mut upstream_stream, MAX_HTTP_HEAD_BYTES)
-        .await
-        .context("failed to read upstream websocket upgrade response for h2 CONNECT")?;
-    let mut response = parse_http_response_head(&response_head)?;
-    let upstream_status = response.status;
-    sanitize_websocket_connect_response_for_h2(&mut response, upstream_status)?;
 
     let mut flow = Flow::new(RequestParts {
         method: request_method.clone(),
@@ -1306,6 +1251,16 @@ async fn handle_h2_websocket_tunnel(
     flow.metadata.tls_sni = sni.clone();
     flow.metadata.connect_target = target_host;
     flow.metadata.client_protocol = Some("h2".to_string());
+    stages.process_request(&mut flow).await?;
+    let plan = http1_tls_plan(&flow.metadata.fingerprint_config, flow.metadata.transport_id)?;
+    require_tls_policy(plan.as_ref(), stages.tls_compatibility())?;
+    let upstream = super::fetcher::websocket_upgrade(&flow, &OriginTarget::new(host, port), plan.as_ref()).await?;
+    let mut response = streaming_response_head(&upstream);
+    let upstream_status = response.status;
+    sanitize_websocket_connect_response_for_h2(&mut response, upstream_status)?;
+    if request_method == http::Method::CONNECT {
+        response.headers.remove("sec-websocket-accept");
+    }
     flow.metadata.request_protocol = Some(request_protocol.clone());
     flow.metadata.upstream_protocol = Some("http/1.1".to_string());
     flow.metadata.buffering_mode = Some("raw-h2-websocket-tunnel".to_string());
@@ -1327,18 +1282,13 @@ async fn handle_h2_websocket_tunnel(
         .send_response(head, false)
         .context("failed to send extended CONNECT response head")?;
 
-    if !upstream_buffered_tail.is_empty() {
-        send_h2_data(&mut send_stream, &upstream_buffered_tail, false).await?;
-    }
-
     if upstream_status != http::StatusCode::SWITCHING_PROTOCOLS {
-        let (mut upstream_reader, _) = split(upstream_stream);
-        stream_upstream_reader_to_h2(&mut upstream_reader, &mut send_stream).await?;
+        let rejected = super::fetcher::response_into_parts(upstream, 1024 * 1024).await?;
+        send_h2_data(&mut send_stream, rejected.body.as_bytes(), true).await?;
         emit_flow_telemetry(&telemetry, &flow, &sni, peer);
         return Ok(());
     }
-
-    let (mut upstream_reader, mut upstream_writer) = split(upstream_stream);
+    let (mut upstream_reader, mut upstream_writer) = split(upstream.upgrade().await?);
     let client_to_upstream = pump_h2_recv_to_upstream(recv_stream, &mut upstream_writer);
     let upstream_to_client = stream_upstream_reader_to_h2(&mut upstream_reader, &mut send_stream);
     tokio::try_join!(client_to_upstream, upstream_to_client)?;
@@ -1379,140 +1329,6 @@ fn header_contains_token(value: &str, expected: &str) -> bool {
     value
         .split(',')
         .any(|token| token.trim().eq_ignore_ascii_case(expected))
-}
-
-fn build_upstream_tls_connector() -> Result<TlsConnector> {
-    let native_certs = rustls_native_certs::load_native_certs();
-    let mut roots = RootCertStore::empty();
-    let (added, ignored) = roots.add_parsable_certificates(native_certs.certs);
-
-    if !native_certs.errors.is_empty() {
-        tracing::warn!(count = native_certs.errors.len(), "some native root certificates could not be loaded for websocket upstream TLS");
-    }
-    if added == 0 {
-        anyhow::bail!("no native root certificates were loaded for websocket upstream TLS");
-    }
-    if ignored > 0 {
-        tracing::debug!(ignored, "ignored unparsable native root certificates while building websocket upstream TLS connector");
-    }
-
-    let mut config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-
-    Ok(TlsConnector::from(Arc::new(config)))
-}
-
-async fn send_upstream_h2_websocket_handshake<S>(
-    stream: &mut S,
-    parts: &http::request::Parts,
-    host: &str,
-    port: u16,
-) -> Result<()>
-where
-    S: AsyncWrite + Unpin,
-{
-    let path = parts
-        .uri
-        .path_and_query()
-        .map(|value| value.as_str())
-        .unwrap_or("/");
-    let request_line = format!("GET {} HTTP/1.1\r\n", path);
-    stream
-        .write_all(request_line.as_bytes())
-        .await
-        .context("failed to write upstream extended CONNECT request line")?;
-
-    let mut saw_host = false;
-    let mut saw_connection = false;
-    let mut saw_upgrade = false;
-    for (name, value) in parts.headers.iter() {
-        let lower = name.as_str().to_ascii_lowercase();
-        if lower == "proxy-connection" || lower == "proxy-authenticate" || lower == "proxy-authorization" {
-            continue;
-        }
-        if lower == "host" {
-            saw_host = true;
-        }
-        if lower == "connection" {
-            saw_connection = true;
-        }
-        if lower == "upgrade" {
-            saw_upgrade = true;
-        }
-        stream.write_all(name.as_str().as_bytes()).await?;
-        stream.write_all(b": ").await?;
-        stream.write_all(value.as_bytes()).await?;
-        stream.write_all(b"\r\n").await?;
-    }
-
-    if !saw_host {
-        let authority = if port == 443 { host.to_string() } else { format!("{}:{}", host, port) };
-        stream.write_all(b"host: ").await?;
-        stream.write_all(authority.as_bytes()).await?;
-        stream.write_all(b"\r\n").await?;
-    }
-    if !saw_connection {
-        stream.write_all(b"connection: Upgrade\r\n").await?;
-    }
-    if !saw_upgrade {
-        stream.write_all(b"upgrade: websocket\r\n").await?;
-    }
-
-    stream.write_all(b"\r\n").await?;
-    stream.flush().await?;
-    Ok(())
-}
-
-async fn send_upstream_http1_request<S>(
-    stream: &mut S,
-    request: &RequestParts,
-    host: &str,
-    port: u16,
-) -> Result<()>
-where
-    S: AsyncWrite + Unpin,
-{
-    let path = request
-        .uri
-        .path_and_query()
-        .map(|value| value.as_str())
-        .unwrap_or("/");
-    let request_line = format!("{} {} HTTP/1.1\r\n", request.method, path);
-    stream
-        .write_all(request_line.as_bytes())
-        .await
-        .context("failed to write upstream request line")?;
-
-    let mut saw_host = false;
-    for (name, value) in request.headers.iter() {
-        let lower = name.as_str().to_ascii_lowercase();
-        if lower == "proxy-connection" || lower == "proxy-authenticate" || lower == "proxy-authorization" {
-            continue;
-        }
-        if name == http::header::HOST {
-            saw_host = true;
-        }
-        stream.write_all(name.as_str().as_bytes()).await?;
-        stream.write_all(b": ").await?;
-        stream.write_all(value.as_bytes()).await?;
-        stream.write_all(b"\r\n").await?;
-    }
-
-    if !saw_host {
-        let authority = if port == 443 { host.to_string() } else { format!("{}:{}", host, port) };
-        stream.write_all(b"host: ").await?;
-        stream.write_all(authority.as_bytes()).await?;
-        stream.write_all(b"\r\n").await?;
-    }
-
-    stream.write_all(b"\r\n").await?;
-    if !request.body.is_empty() {
-        stream.write_all(request.body.as_bytes()).await?;
-    }
-    stream.flush().await?;
-    Ok(())
 }
 
 const HOP_BY_HOP_HEADERS: &[&str] = &[
@@ -1600,7 +1416,7 @@ async fn send_h2_data(stream: &mut SendStream<Bytes>, data: &[u8], end_stream: b
 
 async fn pump_h2_recv_to_upstream(
     mut recv_stream: h2::RecvStream,
-    upstream_writer: &mut WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>,
+    upstream_writer: &mut WriteHalf<impl AsyncWrite + Unpin>,
 ) -> Result<()> {
     while let Some(frame) = recv_stream.data().await {
         let chunk = frame?;
@@ -1729,7 +1545,7 @@ async fn request_parts_from_h2(
     })
 }
 
-fn resolve_upstream_target(flow: &Flow) -> (String, u16) {
+fn resolve_upstream_target(flow: &Flow) -> Result<(String, u16)> {
     let host = flow
         .metadata
         .tls_sni
@@ -1741,7 +1557,7 @@ fn resolve_upstream_target(flow: &Flow) -> (String, u16) {
                 .map(|t| connect_target_host(t))
         })
         .or_else(|| flow.request.uri.host().map(|h| h.to_string()))
-        .unwrap_or_else(|| "example.com".to_string());
+        .context("missing upstream authority")?;
 
     let port = flow
         .request
@@ -1758,15 +1574,15 @@ fn resolve_upstream_target(flow: &Flow) -> (String, u16) {
             _ => 443,
         });
 
-    (host, port)
+    Ok((host, port))
 }
 
 fn connect_target_host(target: &str) -> String {
-    target.split(':').next().unwrap_or(target).to_string()
+    target.parse::<http::uri::Authority>().map(|a| a.host().trim_matches(['[', ']']).to_string()).unwrap_or_else(|_| target.to_owned())
 }
 
 fn connect_target_port(target: &str) -> Option<u16> {
-    target.split(':').nth(1)?.parse().ok()
+    target.parse::<http::uri::Authority>().ok()?.port_u16()
 }
 
 fn error_chain_contains_message(err: &anyhow::Error, needles: &[&str]) -> bool {
@@ -1776,7 +1592,44 @@ fn error_chain_contains_message(err: &anyhow::Error, needles: &[&str]) -> bool {
     })
 }
 
+// Error chains can include an origin, a full URL or header values.
+// Only emit fixed categories. Classification never controls retries.
+fn stream_failure(err: &anyhow::Error) -> &'static str {
+    for cause in err.chain() {
+        if cause.is::<tokio::time::error::Elapsed>() {
+            return "timeout";
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return match io.kind() {
+                ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable => "unreachable",
+                ErrorKind::ConnectionRefused => "connection_refused",
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => "connection_reset",
+                ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe => "connection_closed",
+                ErrorKind::TimedOut => "timeout",
+                _ => "io",
+            };
+        }
+        if let Some(h2) = cause.downcast_ref::<http2::Error>() {
+            return if h2.is_go_away() {
+                "origin_h2_goaway"
+            } else if h2.is_reset() {
+                "origin_h2_reset"
+            } else {
+                "origin_h2"
+            };
+        }
+        if cause.is::<btls::ssl::Error>() || cause.is::<btls::error::ErrorStack>() {
+            return "origin_tls";
+        }
+        if cause.is::<hyper::Error>() {
+            return "origin_http1";
+        }
+    }
+    "other"
+}
+
 fn is_retryable_upstream_connect_error(err: &anyhow::Error) -> bool {
+    if error_chain_contains_message(err,&["certificate_verify_failed","certificate verify failed"]) {return false;}
     for cause in err.chain() {
         if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
             if matches!(
@@ -1800,23 +1653,6 @@ fn is_retryable_upstream_connect_error(err: &anyhow::Error) -> bool {
             "sslv3_alert_handshake_failure",
             "alert_unexpected_message",
             "sslv3_alert_unexpected_message",
-        ],
-    )
-}
-
-fn is_retryable_upstream_stream_error(err: &anyhow::Error) -> bool {
-    if is_retryable_upstream_connect_error(err) {
-        return true;
-    }
-
-    error_chain_contains_message(
-        err,
-        &[
-            "failed to buffer upstream response body",
-            "failed to read upstream streamed response body",
-            "protocol error",
-            "stream error",
-            "unexpected eof",
         ],
     )
 }
@@ -1870,6 +1706,7 @@ fn emit_flow_telemetry(
     sni: &Option<String>,
     peer: SocketAddr,
 ) {
+    if !telemetry.enabled() { return; }
     telemetry.emit(
         "flow_placeholder",
         flow.id,
@@ -1938,13 +1775,11 @@ mod tests {
         http1_tls_plan,
         http2_upstream_attempts,
         is_retryable_upstream_connect_error,
-        is_retryable_upstream_stream_error,
         is_benign_client_h2_shutdown, is_benign_client_h2_stream_error,
-        is_bootstrap_asset_request, normalize_bootstrap_asset_response,
+        normalize_bootstrap_asset_response,
         is_h2_websocket_upgrade_request, parse_http_request_head,
         parse_http_response_head, resolve_upstream_target, response_requires_body_buffering,
     };
-    use crate::proxy::fetcher::UpstreamMode;
     use crate::proxy::{BodyBuffer, Flow, RequestParts, ResponseParts};
     use http::header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE, ETAG, PRAGMA};
     use http::{Method, Uri, Version};
@@ -2001,7 +1836,7 @@ mod tests {
         flow.metadata.tls_sni = None;
         flow.metadata.connect_target = None;
 
-        let (host, port) = resolve_upstream_target(&flow);
+        let (host, port) = resolve_upstream_target(&flow).unwrap();
 
         assert_eq!(host, "detectportal.firefox.com");
         assert_eq!(port, 80);
@@ -2020,6 +1855,19 @@ mod tests {
     }
 
     #[test]
+    fn explicit_fetch_destination_overrides_script_extension_and_html_type() {
+        let mut request = RequestParts::default();
+        request.uri = Uri::from_static("https://example.test/data.js");
+        request.headers.insert("sec-fetch-dest", HeaderValue::from_static("empty"));
+        let mut response = ResponseParts::default();
+        response.headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        response.headers.insert(ETAG, HeaderValue::from_static("v1"));
+        assert!(!response_requires_body_buffering(&request, &response));
+        normalize_bootstrap_asset_response(&request, &mut response);
+        assert_eq!(response.headers[ETAG], "v1");
+    }
+
+    #[test]
     fn bootstrap_asset_requests_require_buffering() {
         let mut request = RequestParts {
             method: Method::GET,
@@ -2032,15 +1880,8 @@ mod tests {
             .headers
             .insert("sec-fetch-dest", HeaderValue::from_static("script"));
 
-        assert!(is_bootstrap_asset_request(&request));
+        assert!(request.is_bootstrap_asset());
         assert!(response_requires_body_buffering(&request, &ResponseParts::default()));
-    }
-
-    #[test]
-    fn retryable_upstream_stream_errors_accept_protocol_failures() {
-        let err = anyhow::anyhow!("failed to read upstream streamed response body: protocol error: stream closed");
-
-        assert!(is_retryable_upstream_stream_error(&err));
     }
 
     #[test]
@@ -2085,22 +1926,17 @@ mod tests {
     }
 
     #[test]
-    fn http2_attempts_include_profiled_http11_fallback_before_transparent_h2() {
-        let profile: serde_json::Value = serde_json::from_str(include_str!("../../profiles/chrome-windows.json"))
-            .expect("profile should parse");
-
-        let attempts = http2_upstream_attempts(&profile, Uuid::nil()).expect("attempts should build");
-
-        assert!(attempts.len() >= 4);
-        assert!(attempts.iter().take(attempts.len() - 2).all(|attempt| matches!(attempt.upstream_mode, UpstreamMode::PreferHttp2) && attempt.tls_plan.is_some()));
-        let http1_fallback = &attempts[attempts.len() - 2];
-        assert!(matches!(http1_fallback.upstream_mode, UpstreamMode::Http1Only));
-        assert_eq!(http1_fallback.transport_note, Some("upstream-http1-only-variant"));
-        assert_eq!(http1_fallback.tls_plan.as_ref().map(|plan| plan.variant_id()), Some("ch_h1_fallback"));
-        let fallback = attempts.last().expect("fallback attempt should exist");
-        assert!(fallback.tls_plan.is_none());
-        assert_eq!(fallback.transport_note, Some("upstream-transparent-h2"));
-        assert!(matches!(fallback.upstream_mode, UpstreamMode::PreferHttp2));
+    fn strict_tls_and_unsafe_methods_never_fall_back() {
+        let profile = serde_json::from_str(include_str!("../../profiles/chrome-windows.json")).unwrap();
+        let attempt = |method, compat| http2_upstream_attempts(&profile, Uuid::nil(), &method, compat).unwrap();
+        for method in [Method::POST, Method::PATCH, Method::DELETE, Method::PUT, Method::CONNECT] {
+            assert_eq!(attempt(method, true).len(), 1);
+        }
+        let strict = attempt(Method::GET, false);
+        assert_eq!(strict.len(), 1);
+        assert!(strict[0].tls_plan.is_some());
+        assert_eq!(attempt(Method::GET, true).len(), 2);
+        assert!(http2_upstream_attempts(&serde_json::Value::Null, Uuid::nil(), &Method::GET, false).is_err());
     }
 
     #[test]
@@ -2124,6 +1960,34 @@ mod tests {
     }
 
     #[test]
+    fn gateway_failures_are_private_and_preserve_head_semantics() {
+        let err = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::TimedOut))
+            .context("private origin timeout");
+        let get = super::gateway_failure(&err, Version::HTTP_2, &Method::GET);
+        assert_eq!(get.status, 504);
+        assert_eq!(get.headers[CACHE_CONTROL], "no-store");
+        assert_eq!(get.body.as_bytes(), b"Gateway Timeout");
+        assert!(!get.headers.contains_key("connection"));
+        let head = super::gateway_failure(&err, Version::HTTP_11, &Method::HEAD);
+        assert!(head.body.is_empty());
+        assert_eq!(head.headers[http::header::CONTENT_LENGTH], get.headers[http::header::CONTENT_LENGTH]);
+        let post = super::gateway_failure(&anyhow::anyhow!("private URL"), Version::HTTP_11, &Method::POST);
+        assert_eq!(post.status, 502);
+        assert_eq!(post.body.as_bytes(), b"Bad Gateway");
+    }
+
+    #[test]
+    fn stream_failure_redacts_context_and_classifies_nested_causes() {
+        let err = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NetworkUnreachable))
+            .context("https://private.invalid/?value=secret");
+        assert_eq!(super::stream_failure(&err), "unreachable");
+        let unknown = anyhow::anyhow!("https://private.invalid/?value=secret");
+        assert_eq!(super::stream_failure(&unknown), "other");
+        let h2 = anyhow::Error::new(http2::Error::from(http2::Reason::PROTOCOL_ERROR));
+        assert_eq!(super::stream_failure(&h2), "origin_h2");
+    }
+
+    #[test]
     fn retryable_upstream_connect_errors_exclude_dns_failures() {
 
         let dns_err = anyhow::anyhow!("client error (Connect): dns error: No such host is known. (os error 11001)");
@@ -2142,7 +2006,7 @@ mod tests {
             "client error (Connect): unexpected EOF",
         ))
         .context("client error (Connect)")
-        .context("wreq fetch failed: method=GET uri=https://lh3.google.com mode=prefer-http2");
+        .context("direct fetch failed: method=GET uri=https://lh3.google.com mode=prefer-http2");
 
         assert!(is_retryable_upstream_connect_error(&err));
     }

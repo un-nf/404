@@ -285,6 +285,7 @@ impl JsInjectionStage {
             CONTENT_LENGTH,
             HeaderValue::from_str(&response.body.len().to_string())?,
         );
+        Self::prevent_session_reuse(response);
         flow.metadata.worker_injected = true;
         flow.metadata.worker_coverage = Some(format!(
             "{destination}: selected surfaces bootstrap inserted; execution unverified"
@@ -302,11 +303,11 @@ impl JsInjectionStage {
             None => return Ok(false),
         };
 
-        if !response.status.is_success() {
+        if !response.is_html_document_for(&flow.request) {
             return Ok(false);
         }
 
-        if !self.prepare_html_body(response)? {
+        if !self.ensure_plain_body(response)? {
             return Ok(false);
         }
 
@@ -351,25 +352,6 @@ impl JsInjectionStage {
         block.push_str("></script>\n");
 
         block
-    }
-
-    fn prepare_html_body(&self, response: &mut ResponseParts) -> Result<bool> {
-        let content_type = response
-            .headers
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(|raw| raw.to_ascii_lowercase())
-            .unwrap_or_default();
-
-        if !content_type.contains("text/html") {
-            return Ok(false);
-        }
-
-        if !self.ensure_plain_body(response)? {
-            return Ok(false);
-        }
-
-        Ok(true)
     }
 
     fn ensure_plain_body(&self, response: &mut ResponseParts) -> Result<bool> {
@@ -465,7 +447,15 @@ impl JsInjectionStage {
         Ok(decoded)
     }
 
+    fn prevent_session_reuse(response: &mut ResponseParts) {
+        response.headers.insert(http::header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+        for key in ["etag", "last-modified", "expires", "content-md5", "digest", "content-digest", "repr-digest"] {
+            response.headers.remove(key);
+        }
+    }
+
     fn mark_injected_response(response: &mut ResponseParts) {
+        Self::prevent_session_reuse(response);
         response.headers.insert(
             HeaderName::from_static(INJECTION_MARKER_HEADER),
             HeaderValue::from_static("1"),
@@ -507,18 +497,28 @@ impl JsInjectionStage {
         Self::find_tag_end(body_lower, "<!doctype")
     }
 
-    fn prepare_meta_csp_nonce(flow: &mut Flow, body: &str) {
-        if flow.metadata.csp_nonce.is_some() {
-            return;
+    fn prepare_document_policy(flow: &mut Flow, body: &str) {
+        let meta = inspect_meta_csp(body);
+        if flow.metadata.csp_nonce.is_none() && meta.present {
+            flow.metadata.csp_nonce = Some(meta.nonce.unwrap_or_else(generate_proxy_nonce));
         }
 
-        if let Some(nonce) = find_meta_csp_nonce(body) {
-            flow.metadata.csp_nonce = Some(nonce);
-            return;
-        }
-
-        if has_meta_csp(body) {
-            flow.metadata.csp_nonce = Some(generate_proxy_nonce());
+        // The parent runtime uses child.Function(string). A blocked attempt
+        // still emits a policy violation even if JavaScript catches the error.
+        let restricted = meta.blocks_frame_constructor || flow.response.as_ref().is_some_and(|response| {
+            response.headers.get_all("content-security-policy").iter().any(|value| {
+                value.to_str().is_ok_and(blocks_frame_constructor)
+            })
+        });
+        if restricted {
+            let config = &mut flow.metadata.js_runtime_config;
+            let fingerprint = match config.get_mut("fingerprint") {
+                Some(nested) => nested,
+                None => config,
+            };
+            if let Some(fields) = fingerprint.as_object_mut() {
+                fields.insert("enable_iframe_protection".into(), false.into());
+            }
         }
     }
 
@@ -534,29 +534,65 @@ struct HtmlAttrMatch {
     quote: Option<char>,
 }
 
-fn has_meta_csp(body: &str) -> bool {
-    find_meta_csp_tag_ranges(body)
-        .into_iter()
-        .any(|(start, end)| is_csp_meta_tag(&body[start..end]))
+#[derive(Default)]
+struct MetaCsp {
+    present: bool,
+    nonce: Option<String>,
+    blocks_frame_constructor: bool,
 }
 
-fn find_meta_csp_nonce(body: &str) -> Option<String> {
+// Function(string) is controlled by script-src, falling back to default-src.
+// Each enforced policy must allow it. Only the first occurrence of a directive
+// counts. script-src-elem, inline nonces and Wasm permissions do not grant eval.
+fn blocks_frame_constructor(value: &str) -> bool {
+    value.split(',').any(|policy| {
+        let mut script = None;
+        let mut default = None;
+        for directive in policy.split(';') {
+            let mut tokens = directive.split_ascii_whitespace();
+            let Some(name) = tokens.next() else { continue };
+            if name.eq_ignore_ascii_case("require-trusted-types-for") {
+                return true;
+            }
+            let target = if name.eq_ignore_ascii_case("script-src") {
+                &mut script
+            } else if name.eq_ignore_ascii_case("default-src") {
+                &mut default
+            } else {
+                continue;
+            };
+            target.get_or_insert_with(|| {
+                tokens.any(|token| token.eq_ignore_ascii_case("'unsafe-eval'"))
+            });
+        }
+        !script.or(default).unwrap_or(true)
+    })
+}
+
+// find_html_attr returns source bytes, not the HTML parser's decoded value.
+// A reference such as &#39; contains a semicolon that is not a CSP separator.
+// Preserve the entire attribute if it might need HTML decoding. Never use a
+// partially parsed policy for nonce discovery or re-escape its ampersands.
+fn plain_meta_policy(tag: &str) -> Option<HtmlAttrMatch> {
+    find_html_attr(tag, "content").filter(|attr| !attr.value.contains('&'))
+}
+
+fn inspect_meta_csp(body: &str) -> MetaCsp {
+    let mut meta = MetaCsp::default();
     for (start, end) in find_meta_csp_tag_ranges(body) {
         let tag = &body[start..end];
         if !is_csp_meta_tag(tag) {
             continue;
         }
-
-        let Some(content) = find_html_attr(tag, "content") else {
-            continue;
-        };
-
-        if let Some(nonce) = extract_existing_nonce(&content.value) {
-            return Some(nonce);
+        meta.present = true;
+        if let Some(content) = find_html_attr(tag, "content") {
+            meta.blocks_frame_constructor |= blocks_frame_constructor(&content.value);
+            if meta.nonce.is_none() && !content.value.contains('&') {
+                meta.nonce = extract_existing_nonce(&content.value);
+            }
         }
     }
-
-    None
+    meta
 }
 
 fn rewrite_meta_csp_tags(body: &str, nonce: &str) -> String {
@@ -584,11 +620,14 @@ fn rewrite_meta_csp_tag(tag: &str, nonce: &str) -> String {
         return tag.to_string();
     }
 
-    let Some(content_attr) = find_html_attr(tag, "content") else {
+    let Some(content_attr) = plain_meta_policy(tag) else {
         return tag.to_string();
     };
 
     let rewritten_policy = rewrite_policy_for_injected_nonce(&content_attr.value, nonce);
+    if rewritten_policy == content_attr.value {
+        return tag.to_string();
+    }
     let replacement = match content_attr.quote {
         Some('\'') => format!(
             "content='{}'",
@@ -751,7 +790,8 @@ fn permits_worker_bootstrap_import(headers: &http::HeaderMap) -> bool {
 fn worker_profile(fingerprint: &serde_json::Value) -> serde_json::Value {
     let mut profile = serde_json::Map::new();
     for key in [
-        "canvas_hash",
+        "rendering_input",
+        "enable_navigator_spoof",
         "user_agent",
         "app_version",
         "platform",
@@ -784,6 +824,7 @@ fn worker_profile(fingerprint: &serde_json::Value) -> serde_json::Value {
         "enable_timezone_spoof",
         "enable_performance_spoof",
         "enable_webgl_spoof",
+        "webgl_policy",
         "webgl_vendor",
         "webgl_renderer",
         "webgl_contexts",
@@ -883,7 +924,9 @@ mod tests {
             Ok("edge") => include_str!("../../../profiles/edge-windows.json"),
             _ => include_str!("../../../profiles/chrome-windows.json"),
         };
-        let profile: serde_json::Value = serde_json::from_str(profile_source).unwrap();
+        let mut profile: serde_json::Value = serde_json::from_str(profile_source).unwrap();
+        profile["fingerprint"]["rendering_input"] =
+            serde_json::Value::String("worker-runtime-test-seed".to_string());
         flow.metadata.js_runtime_config = json!({ "fingerprint": profile["fingerprint"], "startup_salt": "must-not-be-published" });
         let mut response = ResponseParts::default();
         response
@@ -908,7 +951,7 @@ mod tests {
             let source = std::str::from_utf8(&first).unwrap();
             assert!(source.starts_with("/* leading */ 'use strict';"));
             assert!(!source.contains("must-not-be-published"));
-            assert!(source.contains("chrome_win10_canvas_v1"));
+            assert!(source.contains("worker-runtime-test-seed"));
             assert!(flow.metadata.worker_injected);
             assert!(!flow.metadata.script_injected);
             stage.on_response_body(&mut flow).await.unwrap();
@@ -1081,7 +1124,7 @@ mod tests {
         let fingerprint = json!({"storage_quota": 107374182400u64,
             "storage_usage": 1048576, "enable_storage_spoof": false,
             "permission_states": {"camera":"denied"}, "media_capabilities":{"smooth":true},
-            "canvas_hash":"private-seed", "startup_salt":"private-salt", "nonce":"private-nonce"});
+            "enable_navigator_spoof":false, "rendering_input":"origin-only", "canvas_hash":"legacy", "startup_salt":"private-salt", "nonce":"private-nonce"});
         let profile = worker_profile(&fingerprint);
         for key in [
             "storage_quota",
@@ -1092,7 +1135,8 @@ mod tests {
         ] {
             assert_eq!(profile[key], fingerprint[key]);
         }
-        assert_eq!(profile["canvas_hash"], fingerprint["canvas_hash"]);
+        assert_eq!(profile["enable_navigator_spoof"], false);
+        assert_eq!(profile["rendering_input"], "origin-only");
         for key in ["startup_salt", "nonce"] {
             assert!(profile.get(key).is_none());
         }
@@ -1185,6 +1229,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn html_fetch_cache_cannot_supply_a_later_navigation() {
+        let mut flow = Flow::new(RequestParts::default());
+        flow.request.headers.insert("sec-fetch-dest", HeaderValue::from_static("empty"));
+        let mut response = ResponseParts::default();
+        response.headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        response.headers.insert("vary", HeaderValue::from_static("Origin"));
+        flow.response = Some(response);
+        let stage = JsInjectionStage::new(false, 1024);
+        stage.on_response_headers(&mut flow).await.unwrap();
+        let headers = &flow.response.as_ref().unwrap().headers;
+        let values: Vec<_> = headers.get_all("vary").iter().map(|v| v.to_str().unwrap()).collect();
+        assert_eq!(values, ["Origin", "Sec-Fetch-Dest, Sec-Fetch-Mode, Accept, X-Requested-With"]);
+        assert!(!headers.contains_key("access-control-allow-origin"));
+    }
+
+    #[tokio::test]
+    async fn data_responses_remain_byte_exact_before_decoding_or_injection() {
+        for (dest, mode, mime, status) in [
+            ("empty", "cors", "text/html", 200),
+            ("empty", "same-origin", "text/html", 200),
+            ("font", "cors", "text/html", 200),
+            ("document", "navigate", "text/plain; note=text/html", 200),
+            ("document", "navigate", "text/html", 206),
+        ] {
+            let mut flow = Flow::new(RequestParts::default());
+            flow.request.headers.insert("sec-fetch-dest", HeaderValue::from_static(dest));
+            flow.request.headers.insert("sec-fetch-mode", HeaderValue::from_static(mode));
+            let mut response = ResponseParts::default();
+            response.status = http::StatusCode::from_u16(status).unwrap();
+            response.headers.insert(CONTENT_TYPE, HeaderValue::from_static(mime));
+            response.headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            response.headers.insert("etag", HeaderValue::from_static("v1"));
+            let headers = response.headers.clone();
+            let data = gzip_encode(b"<section>partial</section>");
+            response.body.replace(&data);
+            flow.response = Some(response);
+            JsInjectionStage::new(false, 1).on_response_body(&mut flow).await.unwrap();
+            let response = flow.response.unwrap();
+            assert_eq!(response.body.as_bytes(), data.as_slice());
+            assert_eq!(response.headers, headers);
+            assert!(!flow.metadata.script_injected);
+        }
+    }
+
+    #[tokio::test]
+    async fn navigation_including_form_posts_and_frames_still_gets_the_runtime() {
+        for dest in ["document", "iframe", "frame"] {
+            let mut flow = Flow::new(RequestParts::default());
+            flow.request.method = http::Method::POST;
+            flow.request.headers.insert("sec-fetch-dest", HeaderValue::from_static(dest));
+            flow.request.headers.insert("sec-fetch-mode", HeaderValue::from_static("navigate"));
+            let mut response = ResponseParts::default();
+            response.headers.insert(CONTENT_TYPE, HeaderValue::from_static("Text/HTML; charset=utf-8"));
+            response.body.replace(b"<html><head></head></html>");
+            flow.response = Some(response);
+            JsInjectionStage::new(false, 65536).on_response_body(&mut flow).await.unwrap();
+            assert!(flow.metadata.script_injected);
+        }
+    }
+
+    #[tokio::test]
     async fn on_response_body_injects_runtime_block_and_marks_injection() {
         let stage = JsInjectionStage::new(false, 16 * 1024 * 1024);
         let mut flow = Flow::new(RequestParts::default());
@@ -1218,6 +1323,24 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("1")
         );
+    }
+
+    #[tokio::test]
+    async fn geolocation_does_not_create_a_duplicate_legacy_directive() {
+        for legacy in [None, Some("camera 'self'")] {
+            let mut flow = Flow::new(RequestParts::default());
+            let mut response = ResponseParts::default();
+            response.headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html"));
+            if let Some(value) = legacy {
+                response.headers.insert("feature-policy", HeaderValue::from_static(value));
+            }
+            response.body.replace(b"<html><head></head><body>test</body></html>");
+            flow.response = Some(response);
+            JsInjectionStage::new(false, 65536).on_response_body(&mut flow).await.unwrap();
+            let headers = &flow.response.unwrap().headers;
+            assert_eq!(headers["permissions-policy"], "geolocation=()");
+            assert_eq!(headers.get("feature-policy").map(|v| v.to_str().unwrap()), legacy);
+        }
     }
 
     #[tokio::test]
@@ -1336,6 +1459,144 @@ mod tests {
         let body = std::str::from_utf8(response.body.as_bytes()).unwrap();
         assert!(body.contains("<script src=\"/__static/runtime.js\""));
         assert!(response.headers.get(CONTENT_ENCODING).is_none());
+    }
+
+    #[test]
+    fn frame_constructor_uses_effective_eval_policy() {
+        for policy in [
+            "script-src 'self' 'nonce-page'",
+            "default-src 'none'; script-src-elem 'self'",
+            "script-src 'wasm-unsafe-eval' 'unsafe-inline'",
+            "default-src 'unsafe-eval'; SCRIPT-SRC 'self'",
+            "script-src; script-src 'unsafe-eval'",
+            "script-src 'unsafe-eval', default-src 'self'",
+            "script-src 'unsafe-eval'; require-trusted-types-for 'script'",
+        ] {
+            assert!(blocks_frame_constructor(policy), "{policy}");
+        }
+        for policy in [
+            "img-src 'self'",
+            "script-src-elem 'none'; script-src-attr 'none'",
+            "default-src 'none'; script-src 'unsafe-eval'",
+            "script-src 'UNSAFE-EVAL'; script-src 'none'",
+            "default-src 'unsafe-eval', style-src 'self'",
+        ] {
+            assert!(!blocks_frame_constructor(policy), "{policy}");
+        }
+    }
+
+    #[test]
+    fn enforced_eval_restriction_is_scoped_to_the_document() {
+        let meta = r#"<meta http-equiv="Content-Security-Policy" content="script-src &#39;self&#39;">"#;
+        for (name, body, enabled) in [
+            ("content-security-policy", "", false),
+            ("content-security-policy-report-only", meta, false),
+            ("content-security-policy-report-only", "", true),
+        ] {
+            let mut flow = Flow::new(RequestParts::default());
+            flow.metadata.js_runtime_config = json!({"fingerprint":{"enable_iframe_protection":true}});
+            let mut response = ResponseParts::default();
+            response.headers.append(name, HeaderValue::from_static("img-src 'self'"));
+            response.headers.append(name, HeaderValue::from_static("script-src 'self'"));
+            flow.response = Some(response);
+            JsInjectionStage::prepare_document_policy(&mut flow, body);
+            assert_eq!(flow.metadata.js_runtime_config["fingerprint"]["enable_iframe_protection"], enabled);
+            let headers = &flow.response.unwrap().headers;
+            assert_eq!(headers.get_all(name).iter().last().unwrap(), "script-src 'self'");
+        }
+    }
+
+    #[tokio::test]
+    async fn trusted_types_limits_frame_bootstrap_only_for_enforcing_documents() {
+        let stage = JsInjectionStage::new(false, 16 * 1024 * 1024);
+        let meta = r#"<meta http-equiv="Content-Security-Policy" content="require-trusted-types-for &#39;script&#39;">"#;
+        for (header, extra, enabled) in [
+            ("content-security-policy", "", false),
+            ("content-security-policy-report-only", meta, false),
+            ("content-security-policy-report-only", "", true),
+        ] {
+            let mut flow = Flow::new(RequestParts::default());
+            flow.metadata.js_runtime_config = json!({"fingerprint": {
+                "enable_iframe_protection": true, "enable_canvas_spoof": true
+            }});
+            flow.metadata.csp_nonce = Some("origin".into());
+            let mut response = ResponseParts::default();
+            response.headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html"));
+            response.headers.append(header, HeaderValue::from_static("img-src 'self'"));
+            response.headers.append(header, HeaderValue::from_static(
+                "trusted-types example, REQUIRE-TRUSTED-TYPES-FOR 'script'"
+            ));
+            response.body.replace(format!("<html><head>{extra}</head><body></body></html>").as_bytes());
+            flow.response = Some(response);
+            stage.on_response_body(&mut flow).await.unwrap();
+            assert!(flow.metadata.script_injected);
+            let response = flow.response.unwrap();
+            let body = std::str::from_utf8(response.body.as_bytes()).unwrap();
+            let encoded = body.split_once("data-static-config-b64=\"").unwrap().1.split('"').next().unwrap();
+            let config: serde_json::Value = serde_json::from_slice(&BASE64_STANDARD.decode(encoded).unwrap()).unwrap();
+            assert_eq!(config["fingerprint"]["enable_iframe_protection"], enabled);
+            assert_eq!(config["fingerprint"]["enable_canvas_spoof"], true);
+            assert_eq!(response.headers.get_all(header).iter().count(), 2);
+            assert!(body.contains(extra));
+        }
+    }
+
+    #[test]
+    fn frame_policy_checks_later_meta_even_after_nonce_discovery() {
+        let mut flow = Flow::new(RequestParts::default());
+        flow.metadata.js_runtime_config = json!({"enable_iframe_protection": true});
+        let first = r#"<meta http-equiv="Content-Security-Policy" content="script-src 'nonce-first'">"#;
+        let second = r#"<meta http-equiv="Content-Security-Policy" content="require-trusted-types-for 'script'">"#;
+        JsInjectionStage::prepare_document_policy(&mut flow, &format!("{first}{second}"));
+        assert_eq!(flow.metadata.csp_nonce.as_deref(), Some("first"));
+        assert_eq!(flow.metadata.js_runtime_config["enable_iframe_protection"], false);
+        assert!(!blocks_frame_constructor("trusted-types require-trusted-types-for"));
+    }
+
+    #[tokio::test]
+    async fn meta_csp_is_preserved_in_the_injected_document_with_a_header_nonce() {
+        let stage = JsInjectionStage::new(false, 16 * 1024 * 1024);
+        let mut flow = Flow::new(RequestParts::default());
+        flow.metadata.js_runtime_config = json!({});
+        flow.metadata.csp_nonce = Some("header123".into());
+        let mut response = ResponseParts::default();
+        response.headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        let tag = r#"<meta content='default-src &#39;none&#39;; style-src &#39;self&#39;' http-equiv="Content-Security-Policy">"#;
+        response.body.replace(format!("<html><head>{tag}</head><body>ok</body></html>").as_bytes());
+        flow.response = Some(response);
+        stage.on_response_body(&mut flow).await.unwrap();
+        let body = std::str::from_utf8(flow.response.as_ref().unwrap().body.as_bytes()).unwrap();
+        assert!(flow.metadata.script_injected);
+        assert_eq!(body.matches(tag).count(), 1);
+        assert!(!body.contains("&amp;#39;"));
+    }
+
+    #[test]
+    fn meta_csp_preserves_html_references_and_other_directives() {
+        for quote in ["&#39;", "&#x27;", "&apos;", "&#00039;", "&amp;#39;"] {
+            let tag = format!(
+                r#"<meta http-equiv="Content-Security-Policy" content="default-src {quote}none{quote}; script-src {quote}nonce-original{quote}; style-src {quote}unsafe-inline{quote}; require-trusted-types-for {quote}script{quote}">"#
+            );
+            assert_eq!(rewrite_meta_csp_tags(&tag, "test"), tag);
+        }
+    }
+
+    #[test]
+    fn meta_csp_does_not_parse_partial_or_ambiguous_attribute_values() {
+        for value in [
+            "script-src 'nonce-outside' &unknown;",
+            "script-src 'nonce-outside' &#39",
+            "script-src 'nonce-outside' https://example.invalid/?a=1&amp;b=2",
+        ] {
+            let tag = format!(r#"<meta http-equiv="Content-Security-Policy" content="{value}">"#);
+            assert_eq!(inspect_meta_csp(&tag).nonce, None);
+            let plain = r#"<meta http-equiv="Content-Security-Policy" content="script-src 'nonce-plain'">"#;
+            let both = format!("{tag}{plain}");
+            assert_eq!(inspect_meta_csp(&both).nonce.as_deref(), Some("plain"));
+            let result = rewrite_meta_csp_tags(&both, "test");
+            assert!(result.starts_with(&tag));
+            assert!(result.contains("'nonce-test'"));
+        }
     }
 
     #[tokio::test]
@@ -1480,6 +1741,23 @@ mod tests {
 
 #[async_trait]
 impl FlowStage for JsInjectionStage {
+    async fn on_response_headers(&self, flow: &mut Flow) -> Result<()> {
+        // A raw fragment and an injected navigation can share a URL. Keep
+        // their cache keys separate without replacing origin Vary fields.
+        if let Some(response) = flow.response.as_mut() {
+            if response.has_html_type()
+                && !flow.request.may_be_document()
+                && !response.headers.get_all(http::header::VARY).iter().any(|v| v == "*")
+            {
+                response.headers.append(
+                    http::header::VARY,
+                    HeaderValue::from_static("Sec-Fetch-Dest, Sec-Fetch-Mode, Accept, X-Requested-With"),
+                );
+            }
+        }
+        Ok(())
+    }
+
     async fn on_response_body(&self, flow: &mut Flow) -> Result<()> {
         if self.inject_worker(flow)? {
             return Ok(());
@@ -1496,7 +1774,7 @@ impl FlowStage for JsInjectionStage {
             std::str::from_utf8(response_ref.body.as_bytes())?.to_owned()
         };
 
-        Self::prepare_meta_csp_nonce(flow, &body_owned);
+        Self::prepare_document_policy(flow, &body_owned);
         // Request browser-enforced denial where the host supports this policy.
         // JS checks actual policy support and retains denial fallback otherwise.
         let fingerprint = flow
@@ -1531,25 +1809,34 @@ impl FlowStage for JsInjectionStage {
             response
                 .headers
                 .insert("permissions-policy", HeaderValue::from_str(&policy)?);
-            let legacy = response
-                .headers
-                .get_all("feature-policy")
-                .iter()
+            // Current engines use Permissions-Policy. Only tighten an
+            // existing legacy geolocation rule. Adding a second rule on
+            // every page causes conflicting-policy warnings in Chromium.
+            if response.headers.get_all("feature-policy").iter()
                 .filter_map(|v| v.to_str().ok())
-                .flat_map(|value| value.split(';'))
-                .filter(|directive| directive.split_whitespace().next() != Some("geolocation"))
-                .map(str::trim)
-                .filter(|directive| !directive.is_empty())
-                .collect::<Vec<_>>()
-                .join("; ");
-            let legacy = if legacy.is_empty() {
-                "geolocation 'none'".to_string()
-            } else {
-                format!("{legacy}; geolocation 'none'")
-            };
-            response
-                .headers
-                .insert("feature-policy", HeaderValue::from_str(&legacy)?);
+                .flat_map(|v| v.split(';'))
+                .any(|d| d.split_ascii_whitespace().next() == Some("geolocation"))
+            {
+                let legacy = response
+                    .headers
+                    .get_all("feature-policy")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .flat_map(|value| value.split(';'))
+                    .filter(|directive| directive.split_whitespace().next() != Some("geolocation"))
+                    .map(str::trim)
+                    .filter(|directive| !directive.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let legacy = if legacy.is_empty() {
+                    "geolocation 'none'".to_string()
+                } else {
+                    format!("{legacy}; geolocation 'none'")
+                };
+                response
+                    .headers
+                    .insert("feature-policy", HeaderValue::from_str(&legacy)?);
+            }
         }
 
         let injection_block = self.build_injection_block(flow);

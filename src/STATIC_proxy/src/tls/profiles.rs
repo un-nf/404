@@ -399,7 +399,7 @@ pub fn validate_profile_coherence(profile: &Value) -> Vec<String> {
 
     if schema.schema_version != 2 {
         warnings.push(format!(
-            "TLS schema_version '{}' is not explicitly validated by the current wreq adapter",
+            "TLS schema_version '{}' is not explicitly validated by the current direct adapter",
             schema.schema_version
         ));
     }
@@ -436,17 +436,17 @@ pub fn validate_profile_coherence(profile: &Value) -> Vec<String> {
         let id = variant.id.as_str();
 
         for group in &variant.supported_groups {
-            if !is_supported_wreq_curve_name(group) {
+            if !is_supported_direct_curve_name(group) {
                 warnings.push(format!(
-                    "TLS variant '{id}' declares supported group '{group}', but the current wreq adapter cannot apply that curve"
+                    "TLS variant '{id}' declares supported group '{group}', but the current direct adapter cannot apply that curve"
                 ));
             }
         }
 
         for group in &variant.key_share_order {
-            if !is_supported_wreq_curve_name(group) {
+            if !is_supported_direct_curve_name(group) {
                 warnings.push(format!(
-                    "TLS variant '{id}' declares key share '{group}', but the current wreq adapter cannot apply that curve"
+                    "TLS variant '{id}' declares key share '{group}', but the current direct adapter cannot apply that curve"
                 ));
             }
         }
@@ -473,12 +473,12 @@ pub fn validate_profile_coherence(profile: &Value) -> Vec<String> {
             .extension_sequence
             .iter()
             .map(ExtensionDescriptor::normalized_name)
-            .filter(|name| !is_supported_wreq_extension_name(name))
+            .filter(|name| !is_supported_direct_extension_name(name))
             .collect::<Vec<_>>();
 
         if !unsupported_extensions.is_empty() {
             warnings.push(format!(
-                "TLS variant '{id}' includes extension sequence entries that the current wreq adapter cannot model exactly: {}",
+                "TLS variant '{id}' includes extension sequence entries that the current direct adapter cannot model exactly: {}",
                 unsupported_extensions.join(", ")
             ));
         }
@@ -537,7 +537,7 @@ pub fn validate_profile_coherence(profile: &Value) -> Vec<String> {
                 || http2.initial_connection_window_size.is_some())
         {
             warnings.push(
-                "TLS http2.adaptive_window=true overrides explicit initial_window_size and initial_connection_window_size in wreq".to_string(),
+                "TLS http2.adaptive_window=true overrides explicit initial_window_size and initial_connection_window_size in direct".to_string(),
             );
         }
     }
@@ -675,7 +675,7 @@ fn contains_extension(extensions: &[TlsExtensionPlan], expected: &str) -> bool {
     .any(|value| value.name.eq_ignore_ascii_case(expected))
 }
 
-fn is_supported_wreq_extension_name(name: &str) -> bool {
+fn is_supported_direct_extension_name(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "grease"
@@ -921,7 +921,7 @@ impl CipherCatalog {
     }
 }
 
-fn is_supported_wreq_curve_name(name: &str) -> bool {
+fn is_supported_direct_curve_name(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "x25519"
@@ -1545,7 +1545,7 @@ mod tests {
     }
 
     #[test]
-    fn shipped_firefox_profile_is_clean_for_live_wreq_adapter() {
+    fn shipped_firefox_profile_is_clean_for_live_direct_adapter() {
         let profile: Value = serde_json::from_str(include_str!("../../profiles/firefox-windows.json"))
             .expect("firefox-windows.json should parse");
 
@@ -1555,7 +1555,7 @@ mod tests {
     }
 
     #[test]
-    fn shipped_chrome_profile_is_clean_for_live_wreq_adapter() {
+    fn shipped_chrome_profile_is_clean_for_live_direct_adapter() {
         let profile: Value = serde_json::from_str(include_str!("../../profiles/chrome-windows.json"))
             .expect("chrome-windows.json should parse");
 
@@ -1565,7 +1565,7 @@ mod tests {
     }
 
     #[test]
-    fn shipped_edge_profile_is_clean_for_live_wreq_adapter() {
+    fn shipped_edge_profile_is_clean_for_live_direct_adapter() {
         let profile: Value = serde_json::from_str(include_str!("../../profiles/edge-windows.json"))
             .expect("edge-windows.json should parse");
 

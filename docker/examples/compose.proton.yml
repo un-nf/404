@@ -1,0 +1,176 @@
+# Rose + Gluetun: Proton VPN, WireGuard by default,
+# OpenVPN credentials as the easy-start alternative.
+#
+# What this stack is: Gluetun (the first service) opens the
+# VPN tunnel from YOUR provider credentials in its environment
+# and owns the network namespace: the tunnel AND DNS. Its
+# internal resolver is the namespace's resolver; anything
+# joining the namespace resolves through it, forwarded through
+# the tunnel, and the Rose manager does not touch DNS in this
+# chassis (one DNS owner per chassis, by design). The rose
+# service joins that namespace and shapes its traffic with the
+# Rose engine before it enters the tunnel. Any other container
+# that joins the namespace (the example client at the bottom;
+# replace it with your own application) egresses tunnelled and
+# shaped, with no configuration of its own.
+#
+# Capabilities, exactly: gluetun needs NET_ADMIN and the
+# /dev/net/tun device (Gluetun's own documented requirements
+# for any provider). rose needs SYS_ADMIN (a private bpffs
+# mount and the BPF load; the measured floor on current
+# kernels) and NET_ADMIN (its in-namespace wiring). NEITHER
+# service runs --privileged, and rose needs no devices and no
+# host mounts besides its state volume.
+#
+# The rose_state volume holds the install's identity (secret,
+# epoch counter, journal). Keep it across upgrades: deleting
+# it mints a new identity.
+#
+# Placeholders: every REPLACE_WITH_... value is yours to fill
+# from your provider account. Nothing in this file is a real
+# credential, and the file is safe to keep in a repo once your
+# own values are in a .env file or your secret store instead
+# (compose reads environment substitution the usual way).
+
+services:
+  gluetun:
+    # Pinned to the digest this build was verified against
+    # (the same image the author's own stack runs). Upgrading
+    # Gluetun is: pull the new tag, update the digest.
+    image: qmcgaw/gluetun:latest@sha256:2007375f8f39570976b89a1ee26ab5aae54d66d3d847defbe0cc04011a5caff0
+    container_name: rose-gluetun
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      VPN_SERVICE_PROVIDER: protonvpn
+      # Default path, recommended: WireGuard. Proton does not
+      # hand out a bare key. In your Proton account, open
+      # Downloads, then WireGuard configuration, name the
+      # configuration for this stack (the name is how you
+      # revoke it later), pick a server, and create it. Proton
+      # downloads a config file. Open it and copy PrivateKey
+      # below. The Address line is Proton's standard tunnel
+      # address (10.2.0.2/32) and Gluetun defaults to it, so
+      # WIREGUARD_ADDRESSES is optional; uncomment it only if
+      # your file shows a different address. The key works
+      # for every Proton server: the server picked at creation
+      # does not bind you, and the filters below choose the
+      # actual exit. Keep the downloaded file private or
+      # delete it once the values are copied; it carries the
+      # private key.
+      VPN_TYPE: wireguard
+      WIREGUARD_PRIVATE_KEY: REPLACE_WITH_YOUR_PROTON_WIREGUARD_PRIVATE_KEY
+      # WIREGUARD_ADDRESSES: REPLACE_WITH_THE_ADDRESS_FROM_YOUR_CONFIG_FILE
+      # Alternative, easy start: OpenVPN credentials. Proton
+      # shows a username and password for third-party OpenVPN
+      # clients on your account page (VPN, then OpenVPN
+      # credentials). They cannot sign into Proton's own apps.
+      # To use them, change VPN_TYPE above to openvpn, delete
+      # or comment the WIREGUARD_ lines, and uncomment these:
+      # OPENVPN_USER: REPLACE_WITH_YOUR_PROTON_OPENVPN_USERNAME
+      # OPENVPN_PASSWORD: REPLACE_WITH_YOUR_PROTON_OPENVPN_PASSWORD
+      # OpenVPN is the older, slower protocol and the password
+      # is a standing credential. WireGuard is recommended
+      # once you are running.
+      # Where the identity lives. These filters, not the
+      # server picked when the WireGuard configuration was
+      # created, choose the actual exit. Pick the exit
+      # geography the rest of the identity aligns to
+      # (timezone and locale of the exit); a country is the
+      # broadest filter, cities and regions narrow it. Tor
+      # and Secure Core servers are deliberate picks, not
+      # rotation-pool defaults: see docker/README.md.
+      SERVER_COUNTRIES: Netherlands
+      # SERVER_CITIES: Amsterdam
+      # SERVER_REGIONS: ...
+
+  rose:
+    image: 404-rose:local
+    pull_policy: never
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    container_name: rose-sidecar
+    network_mode: service:gluetun
+    cap_add:
+      - SYS_ADMIN
+      - NET_ADMIN
+    volumes:
+      - rose_state:/var/lib/rose
+    depends_on:
+      - gluetun
+    healthcheck:
+      test: ["CMD", "/bin/sh", "/opt/404/rose-healthcheck.sh"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+
+  # STATIC, the browser-layer proxy, from the same image as
+  # rose with a different entrypoint. It joins the namespace,
+  # so joined containers reach it at 127.0.0.1:4040 (proxy)
+  # and 127.0.0.1:4042 (control), and its own upstream
+  # traffic egresses shaped and tunnelled like a client's.
+  # It needs NO added capabilities and must not be given any.
+  # The static_state volume holds its generated CA, control
+  # token, and runtime config: keep it across upgrades, or
+  # every client must trust a new CA. STATIC_PROFILE picks
+  # the catalog profile it presents; joint identity wiring
+  # with Rose is not part of this chassis yet (see
+  # docker/README.md). If STATIC dies, proxied requests fail
+  # closed while direct traffic keeps flowing shaped and
+  # tunnelled; compose restarts it (unless-stopped).
+  static:
+    image: 404-rose:local
+    pull_policy: never
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m"]
+    container_name: rose-static
+    network_mode: service:gluetun
+    entrypoint: ["/bin/sh", "/opt/404/static-entrypoint.sh"]
+    restart: unless-stopped
+    environment:
+      STATIC_PROFILE: firefox-windows
+      STATIC_TIMEZONE: "${STATIC_TIMEZONE:-}"
+    volumes:
+      - static_state:/var/lib/static
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          printf 'X-404-Control-Token: %s\n' "$$(cat /var/lib/static/control-token)" |
+          curl -fsS -H @- http://127.0.0.1:4042/status | grep -q '"ready":true'
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    depends_on:
+      gluetun:
+        condition: service_started
+      rose:
+        condition: service_healthy
+
+  # An example client. Replace this service with the
+  # application you actually want behind the tunnel (a
+  # downloader, a browser, a scraper): the only line that
+  # matters is network_mode, which puts it in the shared
+  # namespace. It needs no capabilities, no environment, and
+  # no Rose configuration; it inherits the tunnel, the
+  # resolver, and the shaping by joining.
+  client:
+    image: alpine:3.22
+    container_name: rose-example-client
+    network_mode: service:gluetun
+    command: ["sh", "-c", "while true; do sleep 3600; done"]
+    depends_on:
+      rose:
+        condition: service_healthy
+
+volumes:
+  rose_state:
+  static_state:

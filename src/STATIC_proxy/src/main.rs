@@ -53,6 +53,12 @@ impl From<CliMode> for RunMode {
     about = "STATIC: Synthetic Traffic and TLS Identity Camouflage"
 )]
 struct Cli {
+    /// Match the VPN exit (IANA zone, e.g. Europe/Paris). Update after changing exits.
+    #[arg(long)]
+    timezone: Option<String>,
+    /// Permit a warned, unprofiled fallback for GET and HEAD after transport errors.
+    #[arg(long)]
+    tls_compatibility: bool,
     /// Advertised browser storage quota in bytes or B/KiB/MiB/GiB/TiB; not physical disk capacity.
     #[arg(long, value_parser = static_proxy::profile_overrides::parse_storage_bytes)]
     storage_quota: Option<u64>,
@@ -80,6 +86,9 @@ struct Cli {
     /// Print the discovered profile catalog and exit.
     #[arg(long, action = ArgAction::SetTrue)]
     list_profiles: bool,
+    /// Opt in to offline checks of the configured catalog and transport. Exit without listening.
+    #[arg(long,conflicts_with="list_profiles")]
+    validate_local: bool,
 
     /// Override the listener bind address.
     #[arg(long)]
@@ -141,16 +150,30 @@ async fn run() -> anyhow::Result<()> {
 
     let config = load_effective_config(&cli)?;
 
-    if cli.list_profiles {
-        let store = ProfileStore::load_with_overrides(
+    if cli.list_profiles || cli.validate_local {
+        let store = ProfileStore::load_configured(
             config.pipeline.profiles_path.clone(),
             config.pipeline.default_profile.clone(),
             config.pipeline.advertised_storage.clone(),
+            config.pipeline.timezone.clone(),
         )?;
+        if cli.validate_local {
+            let profiles = store.catalog();
+            anyhow::ensure!((1..=32).contains(&profiles.len()), "expected 1 to 32 local profiles");
+            for entry in profiles {
+                store.select_profile(&entry.key)?;
+                let profile = store.active_profile_config().ok_or_else(|| anyhow::anyhow!("missing selected profile"))?;
+                let count = static_proxy::proxy::fetcher::preflight_profile(&profile)?;
+                println!("{} passed local validation ({} TLS variants)", entry.key, count);
+            }
+            println!("No traffic sent. This checks configuration, not browser behavior.");
+            return Ok(());
+        }
         print_profile_catalog(&store);
         return Ok(());
     }
 
+    eprintln!("Timezone: {}. Match your VPN exit and update --timezone when changing exit regions. Reload existing tabs.", config.pipeline.timezone.as_deref().unwrap_or("native"));
     let app = StaticApp::new(config, cli.mode.into()).await?;
 
     app.run().await
@@ -202,6 +225,9 @@ fn load_effective_config(cli: &Cli) -> Result<StaticConfig> {
     if cfg!(target_os = "linux") && matches!(config_source, ConfigSource::ImplicitExample(_)) {
         config.tls.keystore.mode = static_proxy::keystore::KeystoreMode::File;
     }
+    if let Some(zone) = &cli.timezone { config.pipeline.timezone = Some(zone.clone()); }
+    if cli.tls_compatibility { config.pipeline.tls_compatibility = true; }
+    if config.pipeline.tls_compatibility { eprintln!("WARNING: TLS compatibility fallback enabled. Profile parity is not guaranteed."); }
     if let Some(value) = cli.storage_quota { config.pipeline.advertised_storage.quota = Some(value); }
     if let Some(value) = cli.storage_usage { config.pipeline.advertised_storage.usage = Some(value); }
     if let Some(value) = cli.storage_preset.clone() { config.pipeline.advertised_storage.preset = Some(value); }

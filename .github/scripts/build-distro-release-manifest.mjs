@@ -50,11 +50,35 @@ const main = async () => {
     );
   }
 
+  const sbomArg = args.sbom?.trim();
+  const publicSbomPath = args["sbom-path"]?.trim();
+  if ((sbomArg && !publicSbomPath) || (!sbomArg && publicSbomPath)) {
+    throw new Error("--sbom and --sbom-path must be supplied together");
+  }
+  let sbomFields = {};
+  if (sbomArg) {
+    const sbomPath = path.resolve(sbomArg);
+    if (identity(artifactPath) === identity(sbomPath) || identity(outputPath) === identity(sbomPath)) {
+      throw new Error("SBOM must be distinct from the artifact and manifest");
+    }
+    if (!(await fs.lstat(sbomPath)).isFile()) {
+      throw new Error("SBOM must be a regular file");
+    }
+    if (!publicSbomPath.startsWith("/") || publicSbomPath.startsWith("//")) {
+      throw new Error("Invalid publication path for SBOM");
+    }
+    sbomFields = {
+      sbom_sha256: await sha256File(sbomPath),
+      sbom_path: publicSbomPath,
+    };
+  }
+
   const manifest = {
     version,
     sha256: await sha256File(artifactPath),
     artifact_path: publicArtifactPath,
     published_at: publishedAt,
+    ...sbomFields,
   };
 
   await fs.mkdir(path.dirname(outputPath), { recursive: true });

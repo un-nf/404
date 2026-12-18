@@ -1,0 +1,167 @@
+# Rose + Gluetun: a generic WireGuard provider (Gluetun's
+# "custom" provider).
+#
+# Use this file when your provider is not one of Gluetun's
+# named providers, or when you run your own WireGuard server:
+# the environment below is a WireGuard configuration file
+# taken apart into variables, which is all Gluetun's custom
+# provider is. The fields map one to one onto the [Interface]
+# and [Peer] values of the wg-quick config your provider (or
+# your own server) gave you.
+#
+# What this stack is: Gluetun (the first service) opens the
+# VPN tunnel from the values in its environment and owns the
+# network namespace: the tunnel AND DNS. Its internal
+# resolver is the namespace's resolver; anything joining the
+# namespace resolves through it, forwarded through the
+# tunnel, and the Rose manager does not touch DNS in this
+# chassis (one DNS owner per chassis, by design). The rose
+# service joins that namespace and shapes its traffic with
+# the Rose engine before it enters the tunnel. The static
+# service (same image, different entrypoint) joins too and
+# serves the browser-layer proxy at 127.0.0.1:4040 inside
+# the namespace; point a joined browser or application at
+# that proxy and its traffic presents the selected STATIC
+# profile on the shaped, tunnelled path. Any other
+# container that joins the namespace (the example client at
+# the bottom; replace it with your own application) egresses
+# tunnelled and shaped, with no configuration of its own.
+#
+# Capabilities, exactly: gluetun needs NET_ADMIN and the
+# /dev/net/tun device (Gluetun's own documented requirements
+# for any provider). rose needs SYS_ADMIN (a private bpffs
+# mount and the BPF load; the measured floor on current
+# kernels) and NET_ADMIN (its in-namespace wiring). NEITHER
+# service runs --privileged, and rose needs no devices and
+# no host mounts besides its state volume.
+#
+# The rose_state volume holds the install's identity (secret,
+# epoch counter, journal). Keep it across upgrades: deleting
+# it mints a new identity.
+#
+# Placeholders: every REPLACE_WITH_... value is yours to
+# fill. Nothing in this file is a real credential. The
+# endpoint below is in the documentation range
+# 203.0.113.0/24 and reaches nothing.
+
+services:
+  gluetun:
+    # Pinned to the digest this build was verified against
+    # (the same image the author's own stack runs). Upgrading
+    # Gluetun is: pull the new tag, update the digest.
+    image: qmcgaw/gluetun:latest@sha256:2007375f8f39570976b89a1ee26ab5aae54d66d3d847defbe0cc04011a5caff0
+    container_name: rose-gluetun
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      VPN_SERVICE_PROVIDER: custom
+      VPN_TYPE: wireguard
+      # The server's endpoint. Gluetun requires an IP address
+      # here (it does not resolve endpoint hostnames for the
+      # custom provider).
+      WIREGUARD_ENDPOINT_IP: 203.0.113.10
+      WIREGUARD_ENDPOINT_PORT: "51820"
+      # The server's public key ([Peer] PublicKey).
+      WIREGUARD_PUBLIC_KEY: REPLACE_WITH_SERVER_PUBLIC_KEY
+      # Your private key ([Interface] PrivateKey). Yours
+      # alone; it never leaves this file (or your secret
+      # store) and is never sent anywhere by Rose.
+      WIREGUARD_PRIVATE_KEY: REPLACE_WITH_YOUR_PRIVATE_KEY
+      # Optional, only if your provider uses one ([Peer]
+      # PresharedKey). Delete the line if you have none.
+      WIREGUARD_PRESHARED_KEY: REPLACE_WITH_PRESHARED_KEY_OR_DELETE_THIS_LINE
+      # Your tunnel address ([Interface] Address), with its
+      # prefix, exactly as assigned.
+      WIREGUARD_ADDRESSES: REPLACE_WITH_YOUR_TUNNEL_ADDRESS/32
+
+  rose:
+    image: 404-rose:local
+    pull_policy: never
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    container_name: rose-sidecar
+    network_mode: service:gluetun
+    cap_add:
+      - SYS_ADMIN
+      - NET_ADMIN
+    volumes:
+      - rose_state:/var/lib/rose
+    depends_on:
+      - gluetun
+    healthcheck:
+      test: ["CMD", "/bin/sh", "/opt/404/rose-healthcheck.sh"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+
+  # STATIC, the browser-layer proxy, from the same image as
+  # rose with a different entrypoint. It joins the namespace,
+  # so joined containers reach it at 127.0.0.1:4040 (proxy)
+  # and 127.0.0.1:4042 (control), and its own upstream
+  # traffic egresses shaped and tunnelled like a client's.
+  # It needs NO added capabilities and must not be given any.
+  # The static_state volume holds its generated CA, control
+  # token, and runtime config: keep it across upgrades, or
+  # every client must trust a new CA. STATIC_PROFILE picks
+  # the catalog profile it presents; joint identity wiring
+  # with Rose is not part of this chassis yet (see
+  # docker/README.md). If STATIC dies, proxied requests fail
+  # closed while direct traffic keeps flowing shaped and
+  # tunnelled; compose restarts it (unless-stopped).
+  static:
+    image: 404-rose:local
+    pull_policy: never
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m"]
+    container_name: rose-static
+    network_mode: service:gluetun
+    entrypoint: ["/bin/sh", "/opt/404/static-entrypoint.sh"]
+    restart: unless-stopped
+    environment:
+      STATIC_PROFILE: firefox-windows
+      STATIC_TIMEZONE: "${STATIC_TIMEZONE:-}"
+    volumes:
+      - static_state:/var/lib/static
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          printf 'X-404-Control-Token: %s\n' "$$(cat /var/lib/static/control-token)" |
+          curl -fsS -H @- http://127.0.0.1:4042/status | grep -q '"ready":true'
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    depends_on:
+      gluetun:
+        condition: service_started
+      rose:
+        condition: service_healthy
+
+  # An example client. Replace this service with the
+  # application you actually want behind the tunnel: the
+  # only line that matters is network_mode, which puts it in
+  # the shared namespace. It needs no capabilities, no
+  # environment, and no Rose configuration; it inherits the
+  # tunnel, the resolver, and the shaping by joining, and
+  # reaches STATIC at 127.0.0.1:4040 if it wants the
+  # browser layer as well.
+  client:
+    image: alpine:3.22
+    container_name: rose-example-client
+    network_mode: service:gluetun
+    command: ["sh", "-c", "while true; do sleep 3600; done"]
+    depends_on:
+      rose:
+        condition: service_healthy
+
+volumes:
+  rose_state:
+  static_state:

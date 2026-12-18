@@ -32,7 +32,7 @@ export function startWorker(fingerprint) {
         if (!getRuntime().entropy)
             initEntropy();
         const policy = getPolicy();
-        installModule('navigator', true, installNavigator);
+        installModule('navigator', policy.navigatorEnabled, installNavigator);
         installModule('permissions', policy.permissionsEnabled, installPermissions);
         installModule('notifications', policy.notificationsEnabled, installNotifications);
         installModule('storage', policy.storageEnabled, installStorage);

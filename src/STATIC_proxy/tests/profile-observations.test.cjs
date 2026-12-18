@@ -1,7 +1,7 @@
 const {test}=require('node:test'),assert=require('node:assert/strict'),vm=require('node:vm'),path=require('node:path'),fs=require('node:fs'),esbuild=require('../build/node_modules/esbuild')
 const root=path.resolve(__dirname,'..'),profile=JSON.parse(fs.readFileSync(path.join(root,'profiles/chrome-windows.json')))
 const source=esbuild.build({stdin:{contents:`export * from './assets/js/src/core/guard.js';export * from './assets/js/src/core/config.js';export * from './assets/js/src/identity/navigator.js';export * from './assets/js/src/spoofing/webgl.js';`,resolveDir:root},bundle:true,format:'cjs',write:false}).then(r=>r.outputFiles[0].text)
-async function setup(host){const ctx=vm.createContext({module:{exports:{}},host});vm.runInContext(await source,ctx);const api=ctx.module.exports;api.initRuntime();api.loadConfig(profile);return {ctx,api}}
+async function setup(host,legacy = true){const ctx=vm.createContext({module:{exports:{}},host});vm.runInContext(await source,ctx);const api=ctx.module.exports;api.initRuntime();const input=structuredClone(profile);if(legacy)delete input.fingerprint.webgl_policy;api.loadConfig(input);return {ctx,api}}
 test('different native GPUs expose the same exact selected limits, versions and extension observations',async()=>{
  const reports=[]
  for(const host of [64,99999]){
@@ -58,4 +58,22 @@ test('Firefox persona suppresses Chromium UA-data acquisition and neutralizes re
  assert.deepEqual(Array.from(result.brands),[]);assert.deepEqual(Array.from(result.formFactors),[]);assert.equal('futureDeviceId' in result,false)
  assert.throws(()=>vm.runInContext('Object.getOwnPropertyDescriptor(N.prototype,"userAgentData").get.call({})',ctx),/receiver/)
  await assert.rejects(vm.runInContext('UA.prototype.getHighEntropyValues.call({},[])',ctx),/receiver/)
+})
+
+test('shipped WebGL leaves device capabilities intact and scopes readback to the destination',async()=>{
+ const {ctx,api}=await setup(63,false)
+ vm.runInContext(`class GL {
+   drawingBufferWidth=1; drawingBufferHeight=1;
+   getParameter(id){return id===0x1f01?'native':0}
+   isContextLost(){return false}
+   readPixels(x,y,w,h,format,type,a){a.set([30,60,90,255])}
+ }
+ WebGLRenderingContext=GL;gl=new GL();pixels=new Uint8Array(8)`,ctx)
+ api.getRuntime().entropy={hash:()=>1,rng:()=>()=>0.8,sessionId:'origin'}
+ api.installWebGLSpoof()
+ assert.equal(vm.runInContext('gl.getParameter(0x1f01)',ctx),'native')
+ for(let i=0;i<2;i++){
+   vm.runInContext('gl.readPixels(0,0,1,1,6408,5121,pixels)',ctx)
+   assert.deepEqual(Array.from(ctx.pixels),[32,62,92,255,0,0,0,0])
+ }
 })

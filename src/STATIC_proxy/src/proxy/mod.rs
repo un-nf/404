@@ -24,7 +24,7 @@ pub mod pipeline;
 pub mod server;
 pub mod stages;
 
-pub use fetcher::{OriginFetcher, WreqOriginFetcher};
+pub use fetcher::{OriginFetcher, DirectOriginFetcher};
 pub use flow::{BodyBuffer, Flow, FlowMetadata, RequestParts, ResponseParts};
 pub use server::ProxyServer;
 pub use stages::StagePipeline;

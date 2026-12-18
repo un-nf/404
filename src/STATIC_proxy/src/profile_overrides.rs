@@ -44,7 +44,7 @@ impl StorageOverrides {
             return Ok(());
         };
         // Transport-only profiles do not acquire a fabricated JS persona.
-        if !fp.contains_key("canvas_hash") {
+        if !fp.contains_key("canvas_noise") && !fp.contains_key("canvas_hash") {
             if explicit {bail!("advertised storage overrides require a runtime fingerprint profile");}
             return Ok(());
         }

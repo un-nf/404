@@ -6,7 +6,6 @@
   "required": [
     "user_agent",
     "platform",
-    "canvas_hash",
     "webgl_vendor",
     "webgl_renderer",
     "webgl_contexts"
@@ -724,6 +723,12 @@
         "minLength": 1
       }
     },
+    "webgl_policy": { "type": "string", "enum": ["native-readback"], "x-runtime": "partial" },
+    "rendering_input": {
+      "type": "string",
+      "x-runtime": "observation",
+      "x-nonempty": true
+    },
     "canvas_hash": {
       "type": "string",
       "x-runtime": "observation",
@@ -1265,6 +1270,16 @@
       "x-runtime": "observation"
     },
     "enable_headers_spoof": {
+      "type": "boolean",
+      "x-runtime": "observation",
+      "default": true
+    },
+    "enable_navigator_spoof": {
+      "type": "boolean",
+      "x-runtime": "observation",
+      "default": true
+    },
+    "enable_screen_spoof": {
       "type": "boolean",
       "x-runtime": "observation",
       "default": true

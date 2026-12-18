@@ -4,7 +4,8 @@
     "variant": "chrome",
     "platform": "windows",
     "channel": "stable",
-    "selection_weight": 0.7
+    "selection_weight": 0.7,
+    "catalog_mode": "session-v3"
   },
   "extends": [
     "primitives/windows-tcp.json"
@@ -13,7 +14,7 @@
   "replace": [
     [
       "User-Agent",
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36"
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
     ],
     [
       "Accept-Language",
@@ -21,7 +22,7 @@
     ],
     [
       "sec-ch-ua",
-      "\"Google Chrome\";v=\"155\", \"Not.A/Brand\";v=\"8\", \"Chromium\";v=\"155\""
+      "\"Google Chrome\";v=\"159\", \"Not.A/Brand\";v=\"8\", \"Chromium\";v=\"159\""
     ],
     [
       "sec-ch-ua-mobile",
@@ -33,7 +34,7 @@
     ],
     [
       "sec-ch-ua-full-version",
-      "\"155.0.8059.40\""
+      "\"159.0.8154.112\""
     ],
     [
       "sec-ch-ua-platform-version",
@@ -91,14 +92,14 @@
     "access-control-request-method"
   ],
   "fingerprint": {
-    "name": "Chrome 155 - Windows 10",
+    "name": "Chrome 159 - Windows",
     "browser_family": "chromium-like",
     "browser_variant": "chrome",
     "browser_type": "chrome",
-    "browser_version": "155.0.8059.40",
+    "browser_version": "159.0.8154.112",
     "os": "Windows",
     "os_version": "10.0",
-    "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36",
+    "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
     "platform": "Win32",
     "vendor": "Google Inc.",
     "vendor_flavors": [
@@ -109,7 +110,7 @@
       "brands": [
         {
           "brand": "Google Chrome",
-          "version": "155"
+          "version": "159"
         },
         {
           "brand": "Not.A/Brand",
@@ -117,13 +118,13 @@
         },
         {
           "brand": "Chromium",
-          "version": "155"
+          "version": "159"
         }
       ],
       "full_version_list": [
         {
           "brand": "Google Chrome",
-          "version": "155.0.8059.40"
+          "version": "159.0.8154.112"
         },
         {
           "brand": "Not.A/Brand",
@@ -131,14 +132,14 @@
         },
         {
           "brand": "Chromium",
-          "version": "155.0.8059.40"
+          "version": "159.0.8154.112"
         }
       ],
       "platform": "Windows",
       "platform_version": "10.0.0",
       "architecture": "x86",
       "bitness": "64",
-      "ua_full_version": "155.0.8059.40",
+      "ua_full_version": "159.0.8154.112",
       "mobile": false,
       "model": "",
       "wow64": false,
@@ -167,22 +168,19 @@
       "en-US",
       "en"
     ],
-    "canvas_hash": "chrome_win10_canvas_v1",
     "canvas_noise": {
       "small_canvas_threshold": 16,
-      "small_canvas_stride": 20,
-      "default_stride": 10,
-      "noise_probability": 0.1,
-      "delta_min": 1,
-      "delta_max": 1,
+      "small_canvas_stride": 4,
+      "default_stride": 4,
+      "noise_probability": 1,
+      "delta_min": 2,
+      "delta_max": 3,
       "integer_delta": true,
       "touch_alpha": false,
       "log_activity": false
     },
     "webgl_vendor": "Google Inc. (Intel)",
     "webgl_renderer": "ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0)",
-    "webgl_hash": "chrome_win10_webgl_v1",
-    "audio_hash": "chrome_win10_audio_v1",
     "audio_context": {
       "sample_rate": 48000,
       "channel_count": 2,
@@ -246,10 +244,10 @@
     "speech_voice_limit": 2,
     "media_devices_per_kind": 1,
     "save_data": false,
-    "sec_ch_ua": "\"Google Chrome\";v=\"155\", \"Not.A/Brand\";v=\"8\", \"Chromium\";v=\"155\"",
+    "sec_ch_ua": "\"Google Chrome\";v=\"159\", \"Not.A/Brand\";v=\"8\", \"Chromium\";v=\"159\"",
     "sec_ch_ua_mobile": "?0",
     "sec_ch_ua_platform": "\"Windows\"",
-    "sec_ch_ua_full_version": "\"155.0.8059.40\"",
+    "sec_ch_ua_full_version": "\"159.0.8154.112\"",
     "sec_ch_ua_arch": "\"x86\"",
     "sec_ch_ua_platform_version": "\"10.0.0\"",
     "sec_ch_ua_bitness": "\"64\"",
@@ -258,6 +256,9 @@
     "enable_webgl_spoof": true,
     "enable_audio_spoof": true,
     "enable_timezone_spoof": true,
+    "enable_navigator_spoof": true,
+    "enable_screen_spoof": true,
+    "enable_media_capabilities_spoof": true,
     "enable_automation_evasion": true,
     "enable_webrtc_spoof": true,
     "enable_performance_spoof": true,
@@ -272,14 +273,26 @@
     "enable_fingerprint_drift": true,
     "fonts": [
       "Arial",
-      "Times New Roman",
-      "Courier New",
-      "Verdana",
-      "Georgia",
-      "Comic Sans MS",
-      "Trebuchet MS",
       "Arial Black",
-      "Impact"
+      "Calibri",
+      "Cambria",
+      "Candara",
+      "Comic Sans MS",
+      "Consolas",
+      "Constantia",
+      "Corbel",
+      "Courier New",
+      "Georgia",
+      "Impact",
+      "Lucida Console",
+      "Microsoft Sans Serif",
+      "Palatino Linotype",
+      "Segoe UI",
+      "Segoe UI Emoji",
+      "Tahoma",
+      "Times New Roman",
+      "Trebuchet MS",
+      "Verdana"
     ],
     "debug": false,
     "webgl_contexts": {
@@ -556,7 +569,7 @@
         }
       }
     },
-    "app_version": "5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36",
+    "app_version": "5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
     "pdf_viewer_enabled": true,
     "webrtc_transport_policy": "relay-only",
     "battery": {
@@ -564,7 +577,9 @@
       "level": 1,
       "charging_time": 0,
       "discharging_time": null
-    }
+    },
+    "webgl_policy": "native-readback",
+    "font_inventory_policy": "profile-allowlist"
   },
   "seeded_overlays": {
     "hardware_profiles": [
@@ -737,6 +752,70 @@
         "packet_profile": {
           "tcp_window": 64240,
           "tcp_mss": 1380
+        }
+      }
+    ],
+    "font_bundles": [
+      {
+        "id": "windows-core",
+        "weight": 0.75,
+        "fingerprint": {
+          "fonts": [
+            "Arial",
+            "Arial Black",
+            "Calibri",
+            "Cambria",
+            "Candara",
+            "Comic Sans MS",
+            "Consolas",
+            "Constantia",
+            "Corbel",
+            "Courier New",
+            "Georgia",
+            "Impact",
+            "Lucida Console",
+            "Microsoft Sans Serif",
+            "Palatino Linotype",
+            "Segoe UI",
+            "Segoe UI Emoji",
+            "Tahoma",
+            "Times New Roman",
+            "Trebuchet MS",
+            "Verdana"
+          ]
+        }
+      },
+      {
+        "id": "windows-expanded",
+        "weight": 0.25,
+        "fingerprint": {
+          "fonts": [
+            "Arial",
+            "Arial Black",
+            "Calibri",
+            "Cambria",
+            "Candara",
+            "Comic Sans MS",
+            "Consolas",
+            "Constantia",
+            "Corbel",
+            "Courier New",
+            "Georgia",
+            "Impact",
+            "Lucida Console",
+            "Microsoft Sans Serif",
+            "Palatino Linotype",
+            "Segoe UI",
+            "Segoe UI Emoji",
+            "Tahoma",
+            "Times New Roman",
+            "Trebuchet MS",
+            "Verdana",
+            "Bahnschrift",
+            "Cascadia Code",
+            "Cascadia Mono",
+            "Segoe UI Variable"
+          ]
         }
       }
     ]

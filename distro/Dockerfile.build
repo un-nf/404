@@ -1,15 +1,73 @@
-FROM alpine:3.19
+# Build the Rose distro image.
+#
+# Base: Debian slim (official image, maintained by Debian
+# Developers), PINNED to a dated snapshot tag AND the manifest
+# digest as pulled on the build host on 2026-12-07. The digest
+# below identifies the multi-platform image index for the tag.
+# build.sh passes the target platform so Docker selects the matching
+# entry from that index.
+# Base choice is Seth's decision of 2026-12-07 (Debian slim over
+# Alpine, after measured sizes; see the DISTRO design note in the
+# workspace). Trixie (not bookworm) because the manager is built
+# and tested against trixie's libbpf 1.5 on the lab host.
+FROM debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
-RUN apk add --no-cache \
-    bpftool \
-    iproute2 \
-    libgcc
+# Runtime packages, each justified:
+#   iproute2  - `ip`: rose_cohere.sh rebuilds the scoped routes
+#               with it, and the init discovers the default-route
+#               interface with it.
+#   libbpf1   - rose_manager's load/attach library (apt pulls
+#               libelf1t64, zlib1g, libzstd1 as its dependencies).
+#               The manager loads via libbpf. bpftool is a
+#               dev/inspection tool and is BANNED from the runtime
+#               image on any base (decision of 2026-12-07; on
+#               Alpine its package alone dragged in ~192 MB of
+#               LLVM and Python).
+#   procps    - `sysctl`: rose_cohere.sh writes the coherence
+#               sysctls and reads them back with it.
+#   ca-certificates - STATIC's packaged HTTPS trust roots.
+#
+#   setpriv   - the capability wrapper every phase of the
+#               packaged init and stop runs through (Phase 4
+#               capability batch). NOT installed by the apt
+#               line below: it ships in the base image as
+#               part of util-linux (Priority: required). The
+#               build census asserts its presence in the
+#               exported tree, so a base that ever drops it
+#               fails the build, not the first boot.
+# Deliberately absent:
+#   bpftool   - banned, see above. rose_cohere.sh's only bpftool
+#               use is its optional cgroup/sockops branch, which
+#               the packaged init never invokes.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates iproute2 libbpf1 procps \
+ && rm -rf /var/lib/apt/lists/*
 
 COPY rootfs/ /
+COPY artifacts/rose/ /opt/404/rose/
 COPY artifacts/static /opt/404/static
-COPY artifacts/ttl_editor.o /opt/404/ttl_editor.o
+# The STATIC slot is a bundle (joint wiring J1): the binary's
+# profile catalog at /opt/404/profiles (its own default
+# discovery is <exe dir>/profiles) and its config at
+# /opt/404/config/static.example.toml (its implicit config
+# path; on Linux that load path forces the file keystore,
+# the only keystore that works in-distro).
+COPY artifacts/profiles/ /opt/404/profiles/
+COPY artifacts/config/ /opt/404/config/
 
-RUN chmod 0755 /opt/404/static /opt/404/404-init.sh \
-    && mkdir -p /opt/404/certs
+# /var/lib/rose is the manager's runtime home inside the image
+# (state, journal, latch, lock, coherence marker, epoch
+# counter, identity secret, cleanup archives, generated
+# bundles/settings). The packaged init and stop pass
+# --state-dir /var/lib/rose to every manager call and export
+# ROSE_STATE_DIR for the tools (batches 2a/2b); the DISTRO-A8
+# rootfs symlink that relocated the manager's compiled-in
+# paths in the first DISTRO batch is retired, and the census
+# asserts its absence.
+RUN chmod 0755 /opt/404/static /opt/404/404-init.sh /opt/404/rose-stop.sh \
+      /opt/404/rose/manager/rose_manager /opt/404/rose/tools/rose_gen \
+      /opt/404/rose/tools/rose_cohere.sh /opt/404/rose/tools/rose_rotate.sh \
+ && mkdir -p /var/lib/rose /opt/404/certs \
+ && chmod 0700 /var/lib/rose
 
 CMD ["/bin/sh"]

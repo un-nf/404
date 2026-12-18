@@ -77,7 +77,7 @@ impl Flow {
 /// We keep an owned version of the HTTP request rather than hyper's streaming `Body` so
 /// stages can edit data without juggling lifetimes or async readers. Parsing already
 /// fills these fields with the real method, URI, headers, and buffered body.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RequestParts {
 
     pub method: Method,
@@ -89,6 +89,57 @@ pub struct RequestParts {
     pub headers: HeaderMap,
 
     pub body: BodyBuffer,
+}
+
+impl RequestParts {
+    // Fetch and XHR negotiate application data, even on a .js URL or when
+    // text/html appears as a fallback. Older clients may omit Fetch Metadata.
+    pub(crate) fn is_data_request(&self) -> bool {
+        if self.method == Method::OPTIONS {
+            return true;
+        }
+        if let Some(dest) = self.headers.get("sec-fetch-dest") {
+            return dest.as_bytes().eq_ignore_ascii_case(b"empty");
+        }
+        if let Some(mode) = self.headers.get("sec-fetch-mode") {
+            return !mode.as_bytes().eq_ignore_ascii_case(b"navigate");
+        }
+        self.headers.contains_key("x-requested-with") || self.has_application_accept()
+    }
+
+    pub(crate) fn has_application_accept(&self) -> bool {
+        self.headers.get_all(http::header::ACCEPT).iter().any(|value| {
+            value.to_str().map_or(true, |raw| raw.split(',').any(|item| {
+                let mime = item.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+                mime.contains("/vnd.") || mime.ends_with("+html") || mime.ends_with("+json")
+            }))
+        })
+    }
+
+    pub(crate) fn may_be_document(&self) -> bool {
+        !self.is_data_request()
+            && self.headers.get("sec-fetch-mode").is_none_or(|mode| {
+                mode.as_bytes().eq_ignore_ascii_case(b"navigate")
+            })
+            && self.headers.get("sec-fetch-dest").is_none_or(|dest| {
+                ["document", "iframe", "frame"].iter().any(|kind| {
+                    dest.as_bytes().eq_ignore_ascii_case(kind.as_bytes())
+                })
+            })
+    }
+
+    pub(crate) fn is_bootstrap_asset(&self) -> bool {
+        if self.method != Method::GET && self.method != Method::HEAD {
+            return false;
+        }
+        if let Some(dest) = self.headers.get("sec-fetch-dest") {
+            return ["script", "worker", "sharedworker", "serviceworker"]
+                .iter()
+                .any(|kind| dest.as_bytes().eq_ignore_ascii_case(kind.as_bytes()));
+        }
+        let path = self.uri.path().to_ascii_lowercase();
+        !self.is_data_request() && (path.ends_with(".js") || path.ends_with(".mjs"))
+    }
 }
 
 impl Default for RequestParts {
@@ -117,12 +168,32 @@ pub struct ResponseParts {
     pub body: BodyBuffer,
 }
 
+impl ResponseParts {
+    pub(crate) fn has_html_type(&self) -> bool {
+        self.headers.get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
+    }
+
+    // Decide before buffering or decompressing. A partial representation is
+    // never a complete document, even if the origin labels it as HTML.
+    pub(crate) fn is_html_document_for(&self, request: &RequestParts) -> bool {
+        self.status.is_success()
+            && self.status != http::StatusCode::PARTIAL_CONTENT
+            && !self.headers.contains_key(http::header::CONTENT_RANGE)
+            && request.method != Method::HEAD
+            && self.has_html_type()
+            && request.may_be_document()
+    }
+}
+
 /// Growable byte buffer for HTTP request/response bodies.
 ///
 /// Bodies are currently fully buffered in memory via `BytesMut`, which keeps stage logic
 /// simple (no streaming state machines) at the cost of higher memory usage on very large
 /// payloads. We can revisit this once streaming transformations land.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct BodyBuffer {
     /// Internal buffer using BytesMut for efficient growth.
     /// BytesMut pre-allocates capacity and uses copy-on-write for slicing.
@@ -186,6 +257,8 @@ impl BodyBuffer {
 /// the flow without poking at stage internals.
 #[derive(Debug, Default)]
 pub struct FlowMetadata {
+    /// Private transport selection, never serialized to browser configuration.
+    pub transport_id: Uuid,
 
     pub tls_sni: Option<String>,
 

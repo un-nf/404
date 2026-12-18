@@ -1,13 +1,17 @@
 [package]
 name = "static_proxy"
-version = "0.1.0"
+version = "3.0.0"
 edition = "2021"
+# Dependencies require up to 1.89 (oxc crates). The apt rustc on
+# current Debian is older; install Rust with rustup.
+rust-version = "1.89"
 authors = ["404 Contributors"]
 description = "STATIC: Synthetic Traffic and TLS Identity Camouflage"
 license = "AGPL-3.0"
 
 [dependencies]
-anyhow = "*"
+anyhow = "1.0"
+aws-lc-rs = { version = "1", default-features = false }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["json"] }
 base64 = "0.22"
@@ -15,7 +19,7 @@ bytes = "1.11.1"
 clap = { version = "4", features = ["derive"] }
 dashmap = "6"
 directories = "5"
-http = "*"
+http = "1.4"
 http-body = "1"
 h2 = "0.4"
 libc = "0.2"
@@ -42,10 +46,17 @@ lru = "0.16.3"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 brotli = "3"
 zstd = "0.13"
-wreq = { git = "https://github.com/0x676e67/wreq", rev = "d87e9565527e54ceaa748ce541407aef61a35a05" }
+btls = "=0.5.6"
+tokio-btls = "=0.5.6"
+http2 = { version = "=0.5.17", features = ["unstable"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+webpki-root-certs = "1"
+zeroize = "1"
 
 keyring = { version = "3.6.3", features = ["apple-native"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Console", "Win32_System_Memory"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_Security_Cryptography", "Win32_System_Console", "Win32_System_Memory"] }
 oxc_parser = { version = "=0.100.0", default-features = false }
 oxc_allocator = "=0.100.0"
 oxc_span = "=0.100.0"

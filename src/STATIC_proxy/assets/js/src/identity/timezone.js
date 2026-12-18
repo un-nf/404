@@ -12,6 +12,16 @@ export function installTimezone() {
         markModule('timezone', { status: 'disabled' });
         return;
     }
+    // Never replace explicit zone arguments. Temporal.Now may be absent.
+    const now = globalThis.Temporal?.Now;
+    if (now && typeof now.timeZoneId === 'function') {
+        replaceMethod(now, 'timeZoneId', () => zone);
+        for (const name of iterate(['zonedDateTimeISO', 'plainDateTimeISO', 'plainDateISO', 'plainTimeISO'])) {
+            if (typeof now[name] !== 'function') continue;
+            replaceMethod(now, name, (native, receiver, args) =>
+                Reflect.apply(native, receiver, args[0] === undefined ? [zone] : args));
+        }
+    }
     const Native = getRuntime().nativeRefs.intlDateTimeFormat;
     const model = createDateModel(zone, Native, getFingerprint().timezone_legacy_policy);
     const getTime = dateTime;

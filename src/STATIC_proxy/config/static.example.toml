@@ -3,6 +3,9 @@ bind_address = "127.0.0.1"
 bind_port = 4040
 proxy_protocol = "tls"
 
+# Keychain mode is the Windows/macOS desktop default. On Linux
+# and WSL use static.linux.toml (file mode) instead; keychain
+# mode fails startup where no desktop keychain service exists.
 [tls]
 keystore = { mode = "keychain", service = "404.static_proxy", account = "ca_key" }
 
@@ -20,4 +23,4 @@ bind_address = "127.0.0.1"
 bind_port = 4041
 
 [telemetry]
-mode = "stdout"
+mode = "off"

@@ -8,7 +8,6 @@ import { isChromiumLike, isFirefoxLike, resolveBrowserFamily, resolveBrowserVari
 const REQUIRED_FIELDS = [
     'user_agent',
     'platform',
-    'canvas_hash',
     'webgl_vendor',
     'webgl_renderer',
 ];

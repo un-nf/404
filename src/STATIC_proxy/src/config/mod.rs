@@ -21,7 +21,8 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 pub mod settings;
 
 pub use settings::{
-    managed_cache_dir, managed_ca_cert_path, managed_keystore_blob_path, AltSvcStrategy,
-    BodyLimitsConfig, ControlConfig, Http3Config, ListenerConfig, PipelineConfig,
-    ProxyProtocol, StaticConfig, TelemetryConfig, TelemetryMode, TlsConfig,
+    managed_ca_cert_path, managed_cache_dir, managed_control_token_path,
+    managed_keystore_blob_path, AltSvcStrategy, BodyLimitsConfig, ControlConfig, Http3Config,
+    ListenerConfig, PipelineConfig, ProxyProtocol, StaticConfig, TelemetryConfig, TelemetryMode,
+    TlsConfig,
 };

@@ -19,12 +19,15 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 use std::{
     fs,
-    sync::{atomic::{AtomicU64, Ordering}, Arc},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, Result};
-use dashmap::DashMap;
+use parking_lot::Mutex;
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType, IsCa,
     PKCS_ECDSA_P256_SHA256,
@@ -33,7 +36,11 @@ use rustls::crypto::aws_lc_rs::sign::any_supported_type;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{self, sign::CertifiedKey};
 
-use crate::{config::{managed_cache_dir, managed_ca_cert_path, managed_keystore_blob_path, TlsConfig}, ensure_rustls_crypto_provider, keystore::build_keystore};
+use crate::{
+    config::{managed_ca_cert_path, managed_cache_dir, managed_keystore_blob_path, TlsConfig},
+    ensure_rustls_crypto_provider,
+    keystore::build_keystore,
+};
 
 /// TlsProvider handles all the certificate magic that makes MITM interception work.
 #[derive(Debug)]
@@ -72,7 +79,7 @@ impl TlsProvider {
         }
 
         let leaf = self.ca.issue_leaf(&cache_key)?;
-        let certified = build_certified_key(&leaf, self.ca.signer())?;
+        let certified = build_certified_key(&leaf, &self.ca)?;
 
         let arc = Arc::new(certified);
         self.cache.insert(cache_key.clone(), arc.clone());
@@ -91,18 +98,48 @@ pub(crate) fn initialize_ca_material(cfg: &TlsConfig) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn current_ca_certificate_pem(cfg: &TlsConfig) -> Result<String> {
-    let _ = load_or_generate_ca(cfg)?;
-    let path = managed_ca_cert_path();
-    fs::read_to_string(path)
-        .map_err(|e| anyhow!("failed to read managed CA certificate {}: {e}", path.display()))
+pub(crate) fn current_ca_certificate_pem(_cfg: &TlsConfig) -> Result<String> {
+    public_pem(managed_ca_cert_path())
 }
-
-/// Lock-free, thread-safe storage for issued leaf certificates.
+fn public_pem(path: &std::path::Path) -> Result<String> {
+    let bytes = crate::keystore::read_material(path, false)?
+        .ok_or_else(|| anyhow!("missing CA certificate"))?;
+    checked_root(&bytes)?;
+    Ok(String::from_utf8(bytes)?)
+}
+fn checked_root(bytes: &[u8]) -> Result<btls::x509::X509> {
+    use btls::{asn1::Asn1Time, nid::Nid, x509::X509};
+    let text = std::str::from_utf8(bytes)?.trim();
+    anyhow::ensure!(
+        text.starts_with("-----BEGIN CERTIFICATE-----")
+            && text.ends_with("-----END CERTIFICATE-----")
+            && text.matches("-----BEGIN").count() == 1,
+        "expected one public root certificate"
+    );
+    let root = X509::from_pem(bytes)?;
+    let now = Asn1Time::days_from_now(0)?;
+    anyhow::ensure!(
+        root.not_before().compare(&now)?.is_le() && root.not_after().compare(&now)?.is_gt(),
+        "CA outside validity period"
+    );
+    let key = root.public_key()?;
+    let mut names = root.subject_name().entries();
+    anyhow::ensure!(
+        names
+            .next()
+            .is_some_and(|cn| cn.object().nid() == Nid::COMMONNAME
+                && cn.data().as_slice() == b"STATIC Local CA")
+            && names.next().is_none()
+            && root.subject_name().to_der()? == root.issuer_name().to_der()?
+            && root.verify(&key)?,
+        "invalid STATIC CA"
+    );
+    Ok(root)
+}
 
 #[derive(Debug)]
 struct CertificateCache {
-    store: DashMap<String, CachedCert>,
+    store: Mutex<lru::LruCache<String, CachedCert>>,
     ttl: Duration,
     stats: CacheStats,
 }
@@ -118,7 +155,9 @@ impl CertificateCache {
     /// Creates an empty certificate cache with 24-hour TTL.
     fn new() -> Self {
         Self {
-            store: DashMap::new(),
+            store: Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(1024).unwrap(),
+            )),
             ttl: Duration::from_secs(24 * 60 * 60), // 24 hours
             stats: CacheStats::new(),
         }
@@ -126,9 +165,8 @@ impl CertificateCache {
 
     /// Grabs a cached certificate for the given hostname, respecting TTL.
     fn get(&self, host: &str) -> Option<Arc<CertifiedKey>> {
-        match self.store.get(host) {
-            Some(entry) => {
-                let cached = entry.value();
+        match self.store.lock().get(host) {
+            Some(cached) => {
                 if cached.created_at.elapsed() < self.ttl {
                     self.stats.record_hit();
                     Some(cached.key.clone())
@@ -151,7 +189,7 @@ impl CertificateCache {
             key,
             created_at: Instant::now(),
         };
-        self.store.insert(host, cached);
+        self.store.lock().put(host, cached);
     }
 
     fn metrics(&self) -> CacheMetrics {
@@ -162,6 +200,7 @@ impl CertificateCache {
 /// Wraps a self-signed root CA certificate and its private key.
 struct CertificateAuthority {
     cert: Certificate,
+    issuer_der: Vec<u8>,
 }
 
 const CA_KEY_NAME: &str = "ca_key";
@@ -184,74 +223,71 @@ impl CertificateAuthority {
     /// - PEM parsing errors (malformed CA files from manual editing)
     /// - rcgen errors (invalid cert params, unsupported key types)
     fn load_or_generate(cfg: &TlsConfig) -> Result<Self> {
-        let ca_cert_path = managed_ca_cert_path();
-        let keystore = build_keystore(&cfg.keystore, managed_keystore_blob_path().to_path_buf());
-        let ca_cert_exists = ca_cert_path.exists();
-        let ca_key_in_keystore = keystore.get_secret(CA_KEY_NAME)?;
-        let ca_key_exists = ca_key_in_keystore.is_some();
-
-        // If a cert already exists but no key is available, refuse to regenerate to avoid breaking trust.
-        if ca_cert_exists != ca_key_exists {
-            return Err(anyhow!(
-                "managed CA state is inconsistent; remove stale CA artifacts and re-run CA setup"
-            ));
-        }
-
-        if ca_cert_exists && ca_key_exists {
-            let key_bytes = keystore
-                .get_secret(CA_KEY_NAME)?
-                .ok_or_else(|| anyhow!("CA certificate exists but no private key was recovered from secure storage"))?;
-            let key_pem = String::from_utf8(key_bytes)?;
-
-            let key_pair = rcgen::KeyPair::from_pem(&key_pem)?;
-
-            let mut params = CertificateParams::default();
-            params.alg = &PKCS_ECDSA_P256_SHA256;
-            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-            params.distinguished_name = dn_for("STATIC Local CA");
-            params.key_pair = Some(key_pair);
-
-            let cert = Certificate::from_params(params)?;
-
-            // Keep the exported CA certificate aligned with the secure-store key material.
-            // If the disk cert drifted from the DPAPI-backed private key, clients will trust the
-            // wrong root and reject proxied leaf certificates as untrusted.
-            let expected_pem = cert.serialize_pem()?;
-            let needs_rewrite = match fs::read_to_string(&ca_cert_path) {
-                Ok(existing_pem) => existing_pem.trim() != expected_pem.trim(),
-                Err(_) => true,
-            };
-
-            if needs_rewrite {
-                fs::write(&ca_cert_path, expected_pem)?;
-                tracing::warn!(path = %ca_cert_path.display(), "rewrote managed CA certificate to match stored signing key");
-            }
-
-            Ok(Self { cert })
-        } else {
-            // Generate a new CA and persist to disk
-            // Ensure parent directories exist (e.g., ~/.static_proxy/ca/)
-            if let Some(parent) = ca_cert_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-
-            // Generate self-signed CA certificate
-            let cert = generate_ca();
-
-            let key_pem = cert.serialize_private_key_pem();
-            keystore.set_secret(CA_KEY_NAME, key_pem.as_bytes())?;
-
-            // Verify the keystore actually retained the secret (fail fast instead of silently running without a key).
-            match keystore.get_secret(CA_KEY_NAME)? {
-                Some(_) => {
-                    fs::write(ca_cert_path, cert.serialize_pem()?)?;
-                    Ok(Self { cert })
-                }
-                None => Err(anyhow!("keystore did not persist CA key; aborting to avoid thumbprint drift")),
-            }
-        }
+        let path = managed_ca_cert_path();
+        let store = build_keystore(&cfg.keystore, managed_keystore_blob_path().to_path_buf());
+        Self::open_pair(path, store.as_ref())
     }
 
+    fn open_pair(path: &std::path::Path, store: &dyn crate::keystore::KeyStore) -> Result<Self> {
+        use zeroize::Zeroizing;
+        let parent = path.parent().ok_or_else(|| anyhow!("missing CA parent"))?;
+        fs::create_dir_all(parent)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            );
+        }
+        let lock = opts.open(parent.join(".ca.lock"))?;
+        anyhow::ensure!(lock.metadata()?.is_file(), "invalid CA lock");
+        lock.try_lock()
+            .map_err(|e| anyhow!("CA setup unavailable: {e}"))?;
+        let public = crate::keystore::read_material(path, false)?;
+        let key = store.get_secret(CA_KEY_NAME)?.map(Zeroizing::new);
+        match (public, key) {
+            (Some(bytes), Some(key)) => {
+                let root = checked_root(&bytes)?;
+                let key_pair = rcgen::KeyPair::from_pem(std::str::from_utf8(&key)?)?;
+                anyhow::ensure!(
+                    root.public_key()?.public_key_to_der()? == key_pair.public_key_der(),
+                    "CA key mismatch. Restore the original matching pair"
+                );
+                let cert = generate_ca(Some(key_pair))?;
+                Ok(Self {
+                    cert,
+                    issuer_der: root.to_der()?,
+                })
+            }
+            (None, None) => {
+                let cert = generate_ca(None)?;
+                let pem = cert.serialize_pem()?;
+                let issuer_der = checked_root(pem.as_bytes())?.to_der()?;
+                let secret = Zeroizing::new(cert.serialize_private_key_pem());
+                store.set_secret(CA_KEY_NAME, secret.as_bytes())?;
+                let saved = store.get_secret(CA_KEY_NAME)?.map(Zeroizing::new);
+                anyhow::ensure!(
+                    saved
+                        .as_ref()
+                        .is_some_and(|k| k.as_slice() == secret.as_bytes()),
+                    "signing key readback failed"
+                );
+                crate::keystore::write_material(path, pem.as_bytes())?;
+                Ok(Self { cert, issuer_der })
+            }
+            _ => Err(anyhow!(
+                "incomplete CA. Restore the original certificate and signing key before starting"
+            )),
+        }
+    }
     /// Issues a new leaf certificate for the given hostname, signed by this CA.
     fn issue_leaf(&self, server_name: &str) -> Result<Certificate> {
         // Start with default params for a server certificate (not a CA)
@@ -262,15 +298,13 @@ impl CertificateAuthority {
 
         // Set the distinguished name (CN, O, etc.)
         params.distinguished_name = dn_for(server_name);
+        params.not_before = time::OffsetDateTime::now_utc() - time::Duration::minutes(5);
+        params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(30);
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
 
         // Generate the certificate with a new private key
         let cert = Certificate::from_params(params)?;
         Ok(cert)
-    }
-
-    /// Returns a reference to the rcgen Certificate (CA cert + private key).
-    fn signer(&self) -> &Certificate {
-        &self.cert
     }
 }
 
@@ -288,12 +322,12 @@ fn load_or_generate_ca(cfg: &TlsConfig) -> Result<CertificateAuthority> {
 }
 
 /// Converts rcgen Certificate into rustls CertifiedKey (cert chain + signing key).
-fn build_certified_key(leaf: &Certificate, signer: &Certificate) -> Result<CertifiedKey> {
+fn build_certified_key(leaf: &Certificate, signer: &CertificateAuthority) -> Result<CertifiedKey> {
     // Serialize leaf cert, signing it with the CA's private key
-    let leaf_der = CertificateDer::from(leaf.serialize_der_with_signer(signer)?);
+    let leaf_der = CertificateDer::from(leaf.serialize_der_with_signer(&signer.cert)?);
 
     // Serialize CA cert (public part only, no private key)
-    let issuer_der = CertificateDer::from(signer.serialize_der()?);
+    let issuer_der = CertificateDer::from(signer.issuer_der.clone());
 
     // Extract leaf's private key as PKCS#8 DER (not the CA's key!)
     let priv_key = PrivatePkcs8KeyDer::from(leaf.serialize_private_key_der());
@@ -361,20 +395,27 @@ impl CacheStats {
 }
 
 /// Generates a new self-signed Certificate Authority (CA) certificate.
-fn generate_ca() -> Certificate {
+fn generate_ca(key: Option<rcgen::KeyPair>) -> Result<Certificate> {
     let mut params = CertificateParams::default();
 
     // Use ECDSA P-256 for performance and compatibility
     params.alg = &PKCS_ECDSA_P256_SHA256;
 
     // Mark this cert as a CA (can sign other certs)
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_pair = key;
+    params.not_before = time::OffsetDateTime::now_utc() - time::Duration::minutes(5);
+    params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(3650);
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
 
     // Set subject distinguished name (shows up in browser cert viewer)
     params.distinguished_name = dn_for("STATIC Local CA");
 
     // Generate the self-signed cert with a new private key
-    Certificate::from_params(params).expect("failed to create CA")
+    Ok(Certificate::from_params(params)?)
 }
 
 /// Constructs an X.509 Distinguished Name (DN) for the given common name.
@@ -385,4 +426,84 @@ fn dn_for(common_name: &str) -> DistinguishedName {
     dn.push(DnType::CommonName, common_name);
 
     dn
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keystore::KeyStore;
+    #[derive(Default)]
+    struct Store {
+        reads: AtomicU64,
+        key: Mutex<Option<Vec<u8>>>,
+    }
+    impl KeyStore for Store {
+        fn get_secret(&self, _: &str) -> Result<Option<Vec<u8>>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(self.key.lock().clone())
+        }
+        fn set_secret(&self, _: &str, value: &[u8]) -> Result<()> {
+            *self.key.lock() = Some(value.to_vec());
+            Ok(())
+        }
+    }
+    #[test]
+    fn signed_chain_reuses_exact_root_and_status_never_unlocks() {
+        crate::ensure_rustls_crypto_provider().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ca.pem");
+        let store = Store::default();
+        let first = CertificateAuthority::open_pair(&path, &store).unwrap();
+        let original = fs::read(&path).unwrap();
+        let time = fs::metadata(&path).unwrap().modified().unwrap();
+        store.reads.store(0, Ordering::Relaxed);
+        for _ in 0..12 {
+            assert_eq!(public_pem(&path).unwrap().as_bytes(), original);
+        }
+        assert_eq!(store.reads.load(Ordering::Relaxed), 0);
+        let next = CertificateAuthority::open_pair(&path, &store).unwrap();
+        assert_eq!(store.reads.load(Ordering::Relaxed), 1);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), time);
+        let chain = build_certified_key(&next.issue_leaf("origin.test").unwrap(), &next).unwrap();
+        assert_eq!(chain.cert[1].as_ref(), first.issuer_der);
+        let verifying_key = checked_root(&original).unwrap().public_key().unwrap();
+        assert!(btls::x509::X509::from_der(chain.cert[0].as_ref())
+            .unwrap()
+            .verify(&verifying_key)
+            .unwrap());
+        store
+            .set_secret(
+                CA_KEY_NAME,
+                generate_ca(None)
+                    .unwrap()
+                    .serialize_private_key_pem()
+                    .as_bytes(),
+            )
+            .unwrap();
+        assert!(CertificateAuthority::open_pair(&path, &store).is_err());
+        *store.key.lock() = None;
+        assert!(CertificateAuthority::open_pair(&path, &store).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+    #[test]
+    fn private_material_cannot_clobber_an_existing_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("key");
+        crate::keystore::write_material(&path, b"original").unwrap();
+        assert!(crate::keystore::write_material(&path, b"other").is_err());
+        assert_eq!(
+            crate::keystore::read_material(&path, true)
+                .unwrap()
+                .unwrap(),
+            b"original"
+        );
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("link");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(crate::keystore::read_material(&link, true).is_err());
+            fs::hard_link(&path, temp.path().join("hard")).unwrap();
+            assert!(crate::keystore::read_material(&path, true).is_err());
+        }
+    }
 }
