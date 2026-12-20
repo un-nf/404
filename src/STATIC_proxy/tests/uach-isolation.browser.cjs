@@ -36,10 +36,17 @@ async function main(){
   if(req.url.startsWith('/worker-runtime.mjs?')){res.setHeader('Content-Type','text/javascript');return res.end(bundles['worker-module'])}
   if(req.url==='/classic.js'||req.url==='/module.js'){
    res.setHeader('Content-Type','text/javascript');
-   const baseline="await navigator.userAgentData.getHighEntropyValues(['architecture'])";
-   const tail=`const report=await (${probe.toString()})(${JSON.stringify(expected)});postMessage({baseline,...report});`;
-   if(req.url==='/module.js')return res.end(`const baseline=${baseline};await import('/worker-runtime.mjs?profile=${Buffer.from(JSON.stringify(profile.fingerprint)).toString('base64url')}');${tail}`);
-   return res.end(`(async()=>{const baseline=${baseline};${bundles['worker-classic']}(${JSON.stringify(profile.fingerprint)});${tail}})().catch(error=>postMessage({error:String(error)}));`);
+   const setup=req.url==='/module.js'
+    ? "await import('/worker-runtime.mjs?profile='+encoded);"
+    : bundles['worker-classic']+'(fingerprint);';
+   return res.end(`self.onmessage=async ({data:{fingerprint,encoded,expected}})=>{
+    try {
+     const baseline=await navigator.userAgentData.getHighEntropyValues(['architecture']);
+     ${setup}
+     const report=await (${probe.toString()})(expected);
+     postMessage({baseline,...report});
+    } catch(error) { postMessage({error:String(error)}); }
+    };`);
   }
   res.setHeader('Content-Type','text/html');
   res.end('<!doctype html><title>UA-CH regression</title>'+ (req.url==='/protected'?`<script src="/runtime.js" data-static-config-b64="${Buffer.from(JSON.stringify(profile)).toString('base64')}"></script>`:''));
@@ -56,17 +63,20 @@ async function main(){
   const nativeProbe=await page.evaluate(probe,expected),nativeContracts=await page.evaluate(contracts);
   await page.goto(origin+'/protected');
   const patched=await page.evaluate(probe,expected),patchedContracts=await page.evaluate(contracts);
-  const frame=await page.evaluate(async expected=>{
-   const frame=document.createElement('iframe');document.body.append(frame);
-   try{return await frame.contentWindow.eval('('+String(expected.probe)+')') (expected.architecture)}finally{frame.remove()}
-  },{probe:probe.toString(),architecture:expected});
+   const element=await page.evaluateHandle(()=>document.body.appendChild(document.createElement('iframe')));
+  const child=await element.asElement().contentFrame();
+  const frame=await child.evaluate(probe,expected);
+  await element.evaluate(node=>node.remove());
   const workers={};
-  for(const type of ['classic','module'])workers[type]=await page.evaluate(type=>new Promise((resolve,reject)=>{
+  const fingerprint=profile.fingerprint;
+  const encoded=Buffer.from(JSON.stringify(fingerprint)).toString('base64url');
+  for(const type of ['classic','module'])workers[type]=await page.evaluate(({type,...config})=>new Promise((resolve,reject)=>{
    const worker=new Worker('/'+type+'.js',{type});
    const timeout=setTimeout(()=>{worker.terminate();reject(Error('Worker timeout'))},15000);
    worker.onmessage=e=>{clearTimeout(timeout);worker.terminate();resolve(e.data)};
    worker.onerror=e=>{clearTimeout(timeout);worker.terminate();reject(Error(e.message))};
-  }),type);
+   worker.postMessage(config);
+  }),{type,fingerprint,encoded,expected});
   const report={browser:browser.version(),executable:process.env.STATIC_BROWSER_EXECUTABLE||'Playwright Chromium',platform:process.platform,baseline,expected,nativeProbe,nativeContracts,patched,patchedContracts,frame,workers,bundles:Object.fromEntries(Object.entries(bundles).map(([name,value])=>[name,crypto.createHash('sha256').update(value).digest('hex')])),scope:'Generated bundles in local HTTP window, reachable child, classic/module worker. No full proxy or pre-bootstrap guarantee.'};
   fs.mkdirSync(path.join(root,'target/audit-contracts'),{recursive:true});
   fs.writeFileSync(path.join(root,`target/audit-contracts/uach-isolation-${process.env.STATIC_UACH_LABEL||'current'}.json`),JSON.stringify(report,null,2)+'\n');

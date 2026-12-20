@@ -72,6 +72,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <linux/netlink.h>
+#include <linux/openat2.h>
 #include <linux/rtnetlink.h>
 #include <time.h>
 #include <ctype.h>
@@ -153,40 +154,100 @@ static int rose_exec_sanitized(char *const argv[])
 	return -1;
 }
 
-/* Pin directory privacy (checker F-1): pinned bpffs objects are gated
- * ONLY by file permissions (BPF_OBJ_GET ignores caps), so the pin
- * directory is the effective ACL on the profile map. It must be 0700
- * root:root and pins 0600. The manager refuses to start if the pin
- * directory is group/world-accessible and cannot be tightened. */
+/* Resolve all components without symlinks, including the parent of a new directory. */
+enum dir_policy { PRIVATE_DIR, PIN_DIR, STATE_DIR };
+
+static int open_rose_dir_at(int parent, const char *path, enum dir_policy policy)
+{
+	struct open_how how = {
+		.flags = O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC,
+		.resolve = RESOLVE_NO_SYMLINKS,
+	};
+	struct stat st;
+	int fd = syscall(SYS_openat2, parent, path, &how, sizeof(how));
+	int err;
+
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &st) != 0)
+		goto fail;
+	if (policy == STATE_DIR) {
+		if (st.st_uid == geteuid() && !(st.st_mode & 0022))
+			return fd;
+		errno = EPERM;
+		goto fail;
+	}
+	if (st.st_uid != 0 || st.st_gid != 0) {
+		errno = EPERM;
+		goto fail;
+	}
+	if ((st.st_mode & 07777) != 0700) {
+		if (policy != PIN_DIR) {
+			errno = EPERM;
+			goto fail;
+		}
+		if (fchmod(fd, 0700) != 0 || fstat(fd, &st) != 0)
+			goto fail;
+		if ((st.st_mode & 07777) != 0700) {
+			errno = EPERM;
+			goto fail;
+		}
+	}
+	return fd;
+fail:
+	err = errno;
+	close(fd);
+	errno = err;
+	return -1;
+}
+
 static int ensure_pin_dir_private(const char *pin_dir)
 {
+	char *path = strdup(pin_dir), *name;
+	struct open_how how = {
+		.flags = O_DIRECTORY | O_CLOEXEC | O_PATH,
+		.resolve = RESOLVE_NO_SYMLINKS,
+	};
 	struct stat st;
+	int parent = -1, fd = -1, err;
 
-	if (mkdir(pin_dir, 0700) != 0 && errno != EEXIST) {
-		fprintf(stderr, "rose_manager: cannot create pin dir %s: %s\n",
-			pin_dir, strerror(errno));
+	if (!path)
+		return -1;
+	size_t len = strlen(path);
+	while (len && path[len - 1] == '/')
+		path[--len] = '\0';
+	name = strrchr(path, '/');
+	if (name)
+		*name++ = '\0';
+	else
+		name = path;
+	if (!*name || !strcmp(name, ".") || !strcmp(name, "..")) {
+		errno = EINVAL;
+		goto done;
+	}
+	parent = syscall(SYS_openat2, AT_FDCWD,
+			 name == path ? "." : (*path ? path : "/"), &how, sizeof(how));
+	if (parent < 0 || fstat(parent, &st) != 0)
+		goto done;
+	if (st.st_uid != 0 || ((st.st_mode & 0022) && !(st.st_mode & S_ISVTX))) {
+		errno = EPERM;
+		goto done;
+	}
+	if (mkdirat(parent, name, 0700) != 0 && errno != EEXIST)
+		goto done;
+	fd = open_rose_dir_at(parent, name, PIN_DIR);
+done:
+	err = errno;
+	if (parent >= 0)
+		close(parent);
+	free(path);
+	if (fd < 0) {
+		fprintf(stderr, "rose_manager: unsafe or inaccessible pin directory %s: %s\n",
+			pin_dir, strerror(err));
+		errno = err;
 		return -1;
 	}
-	if (stat(pin_dir, &st) != 0)
-		return -1;
-	if ((st.st_mode & 077) != 0) {
-		if (chmod(pin_dir, 0700) != 0 ||
-		    stat(pin_dir, &st) != 0 || (st.st_mode & 077) != 0) {
-			fprintf(stderr,
-				"rose_manager: pin dir %s is group/world "
-				"accessible (mode %o) and cannot be tightened; "
-				"refusing to run\n",
-				pin_dir, st.st_mode & 0777);
-			return -1;
-		}
-		printf("pin_dir: tightened %s to 0700\n", pin_dir);
-	}
-	if (st.st_uid != 0) {
-		fprintf(stderr,
-			"rose_manager: pin dir %s not owned by root; refusing\n",
-			pin_dir);
-		return -1;
-	}
+	close(fd);
 	return 0;
 }
 
@@ -1654,22 +1715,36 @@ static int attach_ts_ingress(const char *obj_path, const char *iface,
 	return 0;
 }
 
-/* Unpin the TS pairing link if one is pinned (detach paths). The
- * pin lives in the manager's own private pin dir under its own
- * name, so removing it when present is always the right cleanup. */
-static void detach_ts_link(const char *pin_dir, const char *iface)
+static int detach_ts_link(const char *pin_dir, const char *iface)
 {
-	char link_path[1024];
+	int fd = open_rose_dir_at(AT_FDCWD, pin_dir, PRIVATE_DIR);
+	int err;
 
-	snprintf(link_path, sizeof(link_path), "%s/%s", pin_dir,
-		 ROSE_TS_LINK_NAME);
-	if (access(link_path, F_OK) == 0) {
-		unlink(link_path);
-		journal_log("receipt detach(tcx-ingress ts-pairing) "
-			    "iface=%s ok", iface);
-		printf("detached(tcx-ingress): ts pairing link unpinned "
-		       "on %s\\n", iface);
+	if (fd < 0) {
+		if (errno == ENOENT)
+			return 0;
+		goto fail;
 	}
+	if (unlinkat(fd, ROSE_TS_LINK_NAME, 0) != 0) {
+		err = errno;
+		close(fd);
+		if (err == ENOENT)
+			return 0;
+		errno = err;
+		goto fail;
+	}
+	close(fd);
+	if (journal_log("receipt detach(tcx-ingress ts-pairing) iface=%s ok", iface) != 0)
+		goto fail;
+	printf("detached(tcx-ingress): ts pairing link unpinned on %s\n", iface);
+	return 0;
+fail:
+	err = errno;
+	fprintf(stderr, "rose_manager: cannot confirm TS link removal on %s: %s\n",
+		iface, strerror(err));
+	journal_log("UNCERTAIN: TS link removal on %s: %s", iface, strerror(err));
+	latch_set("cannot confirm TS link removal");
+	return -1;
 }
 
 /* Provenance resolution is defined with the apply/rotate gate
@@ -2542,8 +2617,8 @@ static int cmd_apply(const char *bundle_path, const char *pin_dir,
 	/* A39, post-write half: a KEEP bundle must not leave a
 	 * pairing attached unowned. */
 	if (bundle.ts_policy == ROSE_TS_KEEP &&
-	    apply_pairing_was_present)
-		detach_ts_link(pin_dir, st.iface);
+	    apply_pairing_was_present && detach_ts_link(pin_dir, st.iface) != 0)
+		return 3;
 	print_bundle_summary("bundle_applied", &bundle);
 	return 0;
 fail2:
@@ -4605,11 +4680,12 @@ static int cmd_detach(const char *iface, const char *pin_dir)
 					    want_id, strerror(-rc));
 				return 2;
 			}
+			if (detach_ts_link(pin_dir, iface) != 0)
+				return 2;
 			journal_log("receipt detach(tcx) iface=%s ok",
 				    iface);
 			printf("detached(tcx): iface=%s (pinned link "
 			       "closed)\n", iface);
-			detach_ts_link(pin_dir, iface);
 			return 0;
 		}
 		if (!have_id) {
@@ -4775,11 +4851,12 @@ static int cmd_detach(const char *iface, const char *pin_dir)
 				    "verdict stands (A96)", iface,
 				    strerror(-rc));
 	}
+		if (detach_ts_link(pin_dir, iface) != 0)
+			return 2;
 		journal_log("receipt detach iface=%s ok", iface);
 		printf("detached: iface=%s prog_id=%u (clsact qdisc "
 		       "left in place; the harness owns qdisc "
 		       "teardown)\n", iface, detached_id);
-		detach_ts_link(pin_dir, iface);
 		return 0;
 	}
 }
@@ -5136,7 +5213,8 @@ static int cmd_emergency_detach(const char *iface, const char *pin_dir)
 					    "attached", iface);
 				return 2;
 			}
-			detach_ts_link(pin_dir, iface);
+			if (detach_ts_link(pin_dir, iface) != 0)
+				return 2;
 			journal_log("receipt emergency-detach(tcx) "
 				    "iface=%s ok; latch left %s",
 				    iface, latched ? "SET (mutations "
@@ -5168,7 +5246,8 @@ static int cmd_emergency_detach(const char *iface, const char *pin_dir)
 				"emergency-detach: detach failed\n");
 			return 2;
 		}
-		detach_ts_link(pin_dir, iface);
+		if (detach_ts_link(pin_dir, iface) != 0)
+			return 2;
 		journal_log("receipt emergency-detach iface=%s ok; "
 			    "latch left %s", iface,
 			    latched ? "SET (mutations still refused "
@@ -5338,7 +5417,7 @@ static int cleanup_probe_attached(const char *iface, const char *pin_dir,
  * planted oversized file can make cleanup copy. */
 #define ROSE_CLEANUP_COPY_MAX (16L << 20)
 
-static int copy_file_bytes(const char *src, const char *dst)
+static int copy_file_bytes(const char *src, int dir, const char *dst)
 {
 	char buf[4096];
 	int in, out, rc = -1;
@@ -5361,7 +5440,7 @@ static int copy_file_bytes(const char *src, const char *dst)
 		close(in);
 		return -1;
 	}
-	out = open(dst, O_WRONLY | O_CREAT | O_EXCL, 0600);
+	out = openat(dir, dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
 	if (out < 0) {
 		close(in);
 		return -1;
@@ -5397,6 +5476,8 @@ done:
 #define ROSE_ARCHIVE_KEEP 5
 
 struct archive_ent {
+	dev_t dev;
+	ino_t ino;
 	char name[256];
 	time_t mtime;
 	long mtime_nsec;
@@ -5413,56 +5494,124 @@ static int archive_ent_cmp(const void *a, const void *b)
 	return strcmp(eb->name, ea->name);
 }
 
-/* Remove one archive directory and the flat files cleanup put
- * in it. Anything unexpected (a subdirectory, an unlink
- * failure) is a failure: pruning must not half-remove an
- * archive and call it pruned. */
-static int remove_archive_dir(const char *path)
+static int cleanup_archive_name(const char *name)
 {
-	DIR *d = opendir(path);
-	struct dirent *de;
-	char child[1408];
-	int failed = 0;
+	if (strncmp(name, "cleanup-", 8) || strspn(name + 8, "0123456789") != 8 ||
+	    name[16] != '-' || strspn(name + 17, "0123456789") != 6)
+		return 0;
+	const char *suffix = name + 23;
+	if (!*suffix)
+		return 1;
+	return *suffix == '-' && suffix[1] >= '1' && suffix[1] <= '9' &&
+	       (suffix[2] == '\0' || (isdigit((unsigned char)suffix[2]) && !suffix[3]));
+}
 
-	if (!d)
+/* Inspect the entire archive before removing any known file. Keep the
+ * manifest until last so an interrupted removal remains identifiable. */
+static int inspect_archive(int root, const struct archive_ent *ent, const char *path, int prune)
+{
+	const char *files[] = { "rose-state.txt", "rose-state.txt.tmp",
+				"rose-coherence.applied", "pins-manifest.txt" };
+	int present[4] = {0}, result = -1;
+	int fd = open_rose_dir_at(root, ent->name, PRIVATE_DIR);
+	struct stat st;
+	DIR *dir;
+	char header[1500], expected[1500];
+
+	if (fd < 0)
 		return -1;
-	while ((de = readdir(d)) != NULL) {
-		struct stat sb;
-
-		if (strcmp(de->d_name, ".") == 0 ||
-		    strcmp(de->d_name, "..") == 0)
-			continue;
-		if (snprintf(child, sizeof(child), "%s/%s", path,
-			     de->d_name) >= (int)sizeof(child) ||
-		    lstat(child, &sb) != 0 || S_ISDIR(sb.st_mode) ||
-		    unlink(child) != 0)
-			failed = 1;
+	dir = fdopendir(fd);
+	if (!dir) {
+		close(fd);
+		return -1;
 	}
-	closedir(d);
-	if (failed)
-		return -1;
-	return rmdir(path);
+	if (fstat(fd, &st) || st.st_dev != ent->dev || st.st_ino != ent->ino)
+		goto done;
+	for (;;) {
+		errno = 0;
+		struct dirent *de = readdir(dir);
+		if (!de) {
+			if (errno)
+				goto done;
+			break;
+		}
+		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+			continue;
+		int i;
+		for (i = 0; i < 4; i++)
+			if (!strcmp(de->d_name, files[i]))
+				break;
+		if (i == 4 || fstatat(fd, files[i], &st, AT_SYMLINK_NOFOLLOW) ||
+		    !S_ISREG(st.st_mode) || st.st_uid || st.st_nlink != 1)
+			goto done;
+		present[i] = 1;
+	}
+	if (!present[3])
+		goto done;
+	int mf = openat(fd, files[3], O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	if (mf < 0)
+		goto done;
+	int len = snprintf(expected, sizeof(expected), "cleanup archive %s\n", path);
+	ssize_t got = read(mf, header, sizeof(header));
+	close(mf);
+	if (len < 0 || (size_t)len >= sizeof(expected) || got < len ||
+	    memcmp(header, expected, (size_t)len))
+		goto done;
+	if (!prune) {
+		result = 0;
+		goto done;
+	}
+	if (journal_log("intent prune archive=%s", path) != 0)
+		goto done;
+	for (int i = 0; i < 4; i++)
+		if (present[i] && unlinkat(fd, files[i], 0))
+			goto done;
+	if (!fstatat(root, ent->name, &st, AT_SYMLINK_NOFOLLOW) &&
+	    st.st_dev == ent->dev && st.st_ino == ent->ino)
+		result = unlinkat(root, ent->name, AT_REMOVEDIR);
+done:
+	closedir(dir);
+	return result;
 }
 
 static void prune_cleanup_archives(const char *archive_root)
 {
-	DIR *d = opendir(archive_root);
+	int root = open_rose_dir_at(AT_FDCWD, archive_root, PRIVATE_DIR);
+	DIR *d = root < 0 ? NULL : fdopendir(root);
 	struct dirent *de;
 	struct archive_ent *ents = NULL;
 	size_t n = 0, cap = 0, i;
 	char path[1408];
 
-	if (!d)
-		return; /* no archive root: nothing to prune */
-	while ((de = readdir(d)) != NULL) {
+	if (!d) {
+		if (root >= 0 || errno != ENOENT)
+			fprintf(stderr, "rose_manager: cannot safely inspect %s: %s\n",
+				archive_root, strerror(errno));
+		if (root >= 0)
+			close(root);
+		return;
+	}
+	for (;;) {
 		struct stat sb;
-
-		if (strncmp(de->d_name, "cleanup-", 8) != 0)
+		errno = 0;
+		de = readdir(d);
+		if (!de) {
+			if (errno) {
+				fprintf(stderr, "rose_manager: incomplete archive scan; skipping prune\n");
+				free(ents);
+				closedir(d);
+				return;
+			}
+			break;
+		}
+		if (!cleanup_archive_name(de->d_name))
 			continue;
-		snprintf(path, sizeof(path), "%s/%s", archive_root,
-			 de->d_name);
-		if (stat(path, &sb) != 0 || !S_ISDIR(sb.st_mode))
+		if (fstatat(root, de->d_name, &sb, AT_SYMLINK_NOFOLLOW) ||
+		    !S_ISDIR(sb.st_mode) || sb.st_uid || sb.st_gid ||
+		    (sb.st_mode & 07777) != 0700) {
+			fprintf(stderr, "rose_manager: skipping unsafe archive %s\n", de->d_name);
 			continue;
+		}
 		if (n == cap) {
 			struct archive_ent *grown;
 
@@ -5480,12 +5629,19 @@ static void prune_cleanup_archives(const char *archive_root)
 		}
 		snprintf(ents[n].name, sizeof(ents[n].name), "%s",
 			 de->d_name);
+		ents[n].dev = sb.st_dev;
+		ents[n].ino = sb.st_ino;
 		ents[n].mtime = sb.st_mtime;
 		ents[n].mtime_nsec = (long)sb.st_mtim.tv_nsec;
+		snprintf(path, sizeof(path), "%s/%s", archive_root, ents[n].name);
+		if (inspect_archive(root, &ents[n], path, 0) != 0) {
+			fprintf(stderr, "rose_manager: preserving unrecognized archive %s\n", path);
+			continue;
+		}
 		n++;
 	}
-	closedir(d);
 	if (n <= ROSE_ARCHIVE_KEEP) {
+		closedir(d);
 		free(ents);
 		return;
 	}
@@ -5493,7 +5649,7 @@ static void prune_cleanup_archives(const char *archive_root)
 	for (i = ROSE_ARCHIVE_KEEP; i < n; i++) {
 		snprintf(path, sizeof(path), "%s/%s", archive_root,
 			 ents[i].name);
-		if (remove_archive_dir(path) == 0)
+		if (inspect_archive(root, &ents[i], path, 1) == 0)
 			journal_log("cleanup prune: removed old archive "
 				    "%s (retention: most recent %d)",
 				    path, ROSE_ARCHIVE_KEEP);
@@ -5502,10 +5658,10 @@ static void prune_cleanup_archives(const char *archive_root)
 				    "old archive %s; retention bound "
 				    "not met", path);
 			fprintf(stderr, "rose_manager: cleanup: "
-				"prune of old archive %s failed; it "
-				"was left in place\n", path);
+				"prune of old archive %s incomplete\n", path);
 		}
 	}
+	closedir(d);
 	free(ents);
 }
 
@@ -5515,7 +5671,8 @@ static int cmd_cleanup(const char *iface_arg, const char *pin_dir)
 	struct rose_state st;
 	const char *iface = iface_arg;
 	char how[256] = "";
-	char path[1024], mpath[1152];
+	char path[1024];
+	int archive_fd = -1;
 	char archive_root[1024], archive_dir[1088], state_tmp[1088];
 	char missing_names[512] = "";
 	int have_state, have_state_tmp, have_marker;
@@ -5737,8 +5894,24 @@ static int cmd_cleanup(const char *iface_arg, const char *pin_dir)
 		return 1;
 	}
 
-	(void)mkdir(archive_root, 0700);
-	if (mkdir(archive_dir, 0700) != 0) {
+	char state_dir[sizeof(archive_root)];
+	snprintf(state_dir, sizeof(state_dir), "%s", archive_root);
+	*strrchr(state_dir, '/') = '\0';
+	int parent = open_rose_dir_at(AT_FDCWD, state_dir, STATE_DIR);
+	int root = -1;
+	if (parent >= 0) {
+		if ((mkdirat(parent, "archive", 0700) == 0 || errno == EEXIST) &&
+		    fsync(parent) == 0)
+			root = open_rose_dir_at(parent, "archive", PRIVATE_DIR);
+		close(parent);
+	}
+	if (root >= 0) {
+		const char *name = strrchr(archive_dir, '/') + 1;
+		if (mkdirat(root, name, 0700) == 0 && fsync(root) == 0)
+			archive_fd = open_rose_dir_at(root, name, PRIVATE_DIR);
+		close(root);
+	}
+	if (archive_fd < 0) {
 		journal_log("cleanup FAILED archive=%s stage=mkdir: %s; "
 			    "nothing removed", archive_dir,
 			    strerror(errno));
@@ -5754,11 +5927,14 @@ static int cmd_cleanup(const char *iface_arg, const char *pin_dir)
 		FILE *mf;
 		int aok = 1;
 
-		snprintf(mpath, sizeof(mpath), "%s/pins-manifest.txt",
-			 archive_dir);
-		mf = fopen(mpath, "w");
-		if (!mf)
+		int manifest = openat(archive_fd, "pins-manifest.txt",
+				      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+		mf = manifest < 0 ? NULL : fdopen(manifest, "w");
+		if (!mf) {
+			if (manifest >= 0)
+				close(manifest);
 			aok = 0;
+		}
 		if (aok) {
 			time_t now = time(NULL);
 
@@ -5842,24 +6018,16 @@ static int cmd_cleanup(const char *iface_arg, const char *pin_dir)
 			if (fclose(mf) != 0)
 				aok = 0;
 		}
-		if (aok && have_state) {
-			snprintf(mpath, sizeof(mpath), "%s/%s", archive_dir,
-				 strrchr(state_path, '/') + 1);
-			if (copy_file_bytes(state_path, mpath) != 0)
-				aok = 0;
-		}
-		if (aok && have_state_tmp) {
-			snprintf(mpath, sizeof(mpath), "%s/%s.tmp",
-				 archive_dir, strrchr(state_path, '/') + 1);
-			if (copy_file_bytes(state_tmp, mpath) != 0)
-				aok = 0;
-		}
-		if (aok && have_marker) {
-			snprintf(mpath, sizeof(mpath), "%s/%s", archive_dir,
-				 strrchr(marker_path, '/') + 1);
-			if (copy_file_bytes(marker_path, mpath) != 0)
-				aok = 0;
-		}
+		if (aok && have_state && copy_file_bytes(state_path, archive_fd, "rose-state.txt"))
+			aok = 0;
+		if (aok && have_state_tmp && copy_file_bytes(state_tmp, archive_fd, "rose-state.txt.tmp"))
+			aok = 0;
+		if (aok && have_marker && copy_file_bytes(marker_path, archive_fd, "rose-coherence.applied"))
+			aok = 0;
+		if (fsync(archive_fd) != 0)
+			aok = 0;
+		if (close(archive_fd) != 0)
+			aok = 0;
 		if (!aok) {
 			journal_log("cleanup FAILED archive=%s "
 				    "stage=archive; nothing removed",

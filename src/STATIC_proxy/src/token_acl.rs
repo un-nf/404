@@ -59,6 +59,43 @@ pub fn create(path: &Path) -> io::Result<File> {
     })
 }
 
+fn is_user_allow_entry(entry: &[u8], sid: &[u8]) -> bool {
+    let offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+    entry.len() == offset + sid.len()
+        && entry[0] == 0 // ACCESS_ALLOWED_ACE_TYPE
+        && entry[1] == 0
+        && usize::from(u16::from_le_bytes([entry[2], entry[3]])) == entry.len()
+        && &entry[offset..] == sid
+}
+
+// The caller keeps the security descriptor and current user's token buffer alive.
+unsafe fn private_acl(acl: *mut ACL, user: PSID) -> bool {
+    unsafe {
+        if acl.is_null() || IsValidAcl(acl) == 0 || user.is_null() || IsValidSid(user) == 0 {
+            return false;
+        }
+        let mut info = ACL_SIZE_INFORMATION::default();
+        if GetAclInformation(acl, (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            std::mem::size_of_val(&info) as u32, AclSizeInformation) == 0 || info.AceCount != 1 {
+            return false;
+        }
+        let sid_len = GetLengthSid(user) as usize;
+        let entry_len = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart) + sid_len;
+        if info.AclBytesInUse as usize != std::mem::size_of::<ACL>() + entry_len {
+            return false;
+        }
+        let mut ace = null_mut();
+        if GetAce(acl, 0, &mut ace) == 0 || ace.is_null() {
+            return false;
+        }
+        // The single entry occupies all used bytes after the ACL header.
+        // Compare with the known SID without treating the entry as a typed SID.
+        let entry = std::slice::from_raw_parts(ace.cast::<u8>(), entry_len);
+        let sid = std::slice::from_raw_parts(user.cast::<u8>(), sid_len);
+        is_user_allow_entry(entry, sid)
+    }
+}
+
 pub fn check(file: &File) -> io::Result<()> {
     current_user(|user| {
         // SAFETY: inspect the opened handle, never a second path lookup. All
@@ -74,16 +111,31 @@ pub fn check(file: &File) -> io::Result<()> {
             let rc = GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                 &mut owner, null_mut(), &mut acl, null_mut(), &mut sd);
             if rc != 0 { return Err(io::Error::from_raw_os_error(rc as i32)); }
-            let (mut flags, mut rev, mut ace) = (0, 0, null_mut());
-            let ok = !owner.is_null() && EqualSid(owner, user) != 0 && !acl.is_null()
+            if sd.is_null() { return Err(invalid()); }
+            let (mut flags, mut rev) = (0, 0);
+            let ok = IsValidSecurityDescriptor(sd) != 0
+                && !owner.is_null() && IsValidSid(owner) != 0
+                && !user.is_null() && IsValidSid(user) != 0 && EqualSid(owner, user) != 0
                 && GetSecurityDescriptorControl(sd, &mut flags, &mut rev) != 0
-                && flags & SE_DACL_PROTECTED != 0 && (*acl).AceCount == 1
-                && GetAce(acl, 0, &mut ace) != 0 && !ace.is_null()
-                && (*(ace as *const ACE_HEADER)).AceType == 0
-                && (*(ace as *const ACE_HEADER)).AceFlags == 0
-                && EqualSid(std::ptr::addr_of_mut!((*(ace as *mut ACCESS_ALLOWED_ACE)).SidStart).cast(), user) != 0;
+                && flags & SE_DACL_PROTECTED != 0 && private_acl(acl, user);
             LocalFree(sd);
             if ok { Ok(()) } else { Err(invalid()) }
         }
     })
+}
+
+#[test]
+fn only_complete_unflagged_user_allow_entries_are_accepted() {
+    let sid = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+    let mut entry = vec![0, 0, 20, 0, 255, 1, 31, 0];
+    entry.extend_from_slice(&sid);
+    assert!(is_user_allow_entry(&entry, &sid));
+    for end in 0..entry.len() {
+        assert!(!is_user_allow_entry(&entry[..end], &sid));
+    }
+    for index in [0, 1, 2, 3, 9, 19] {
+        let mut changed = entry.clone();
+        changed[index] ^= 1;
+        assert!(!is_user_allow_entry(&changed, &sid));
+    }
 }
