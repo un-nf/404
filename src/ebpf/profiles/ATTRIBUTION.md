@@ -4,7 +4,7 @@ The shipped `populations.json` uses the datasets below.
 
 ## CESNET flow dataset (family joints)
 
-Matej Hulák, Václav Bartoš, Tomáš Čejka (CESNET), "Transferability of TCP/IP-based OS fingerprinting models" datasets, Zenodo record 14703490, DOI 10.5281/zenodo. 14703490. Captured September 2024 License: Creative Commons Attribution 4.0 International (CC BY 4.0).
+Matej Hulák, Václav Bartoš, Tomáš Čejka (CESNET), "Transferability of TCP/IP-based OS fingerprinting models" datasets, Zenodo record 14703490, DOI 10.5281/zenodo.14703490. Captured September 2024 License: Creative Commons Attribution 4.0 International (CC BY 4.0).
 
 M. Hulák, V. Bartoš, T. Čejka, "Transferability of TCP/IP-based OS fingerprinting models," in Proc. 2025 IFIP Networking Conference (IFIP Networking), Limassol, Cyprus, May 26-30, 2025, IFIP Open Digital Library, 2025, ISBN 978-3-903176-72-0.
 
